@@ -1,3 +1,4 @@
+import io
 import logging
 import os
 import subprocess
@@ -5,7 +6,7 @@ import sys
 import textwrap
 from pathlib import Path
 
-from domino.cli import _configure_logging
+from domino.cli import _configure_logging, main
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -213,9 +214,11 @@ def test_configure_logging_is_idempotent_and_uses_stderr():
     package_logger = logging.getLogger("domino")
     original_handlers = list(package_logger.handlers)
     original_level = package_logger.level
+    original_propagate = package_logger.propagate
     try:
         package_logger.handlers.clear()
         package_logger.setLevel(logging.NOTSET)
+        package_logger.propagate = True
 
         first = _configure_logging()
         second = _configure_logging()
@@ -223,6 +226,7 @@ def test_configure_logging_is_idempotent_and_uses_stderr():
         assert first is package_logger
         assert second is package_logger
         assert package_logger.level == logging.INFO
+        assert package_logger.propagate is False
         assert len(package_logger.handlers) == 1
         handler = package_logger.handlers[0]
         assert isinstance(handler, logging.StreamHandler)
@@ -235,3 +239,44 @@ def test_configure_logging_is_idempotent_and_uses_stderr():
     finally:
         package_logger.handlers[:] = original_handlers
         package_logger.setLevel(original_level)
+        package_logger.propagate = original_propagate
+
+
+def test_main_does_not_duplicate_or_leak_config_with_root_stdout_handler(monkeypatch):
+    package_logger = logging.getLogger("domino")
+    root_logger = logging.getLogger()
+    original_pkg_handlers = list(package_logger.handlers)
+    original_pkg_level = package_logger.level
+    original_pkg_propagate = package_logger.propagate
+    original_root_handlers = list(root_logger.handlers)
+    original_root_level = root_logger.level
+
+    stdout_stream = io.StringIO()
+    stderr_stream = io.StringIO()
+    try:
+        package_logger.handlers.clear()
+        package_logger.setLevel(logging.NOTSET)
+        package_logger.propagate = True
+        root_logger.handlers[:] = [logging.StreamHandler(stdout_stream)]
+        root_logger.setLevel(logging.INFO)
+
+        monkeypatch.setattr(sys, "stdout", stdout_stream)
+        monkeypatch.setattr(sys, "stderr", stderr_stream)
+        monkeypatch.chdir(REPO_ROOT)
+
+        argv = ["--config-path", "examples/conf", "--config-name", "config"]
+        main(argv)
+        main(argv)
+
+        stderr_output = stderr_stream.getvalue()
+        stdout_output = stdout_stream.getvalue()
+        assert stderr_output.count("Loaded config:") == 2
+        assert "Loaded config:" not in stdout_output
+        assert "work_dir: /tmp/domino" not in stdout_output
+        assert len(package_logger.handlers) == 1
+    finally:
+        package_logger.handlers[:] = original_pkg_handlers
+        package_logger.setLevel(original_pkg_level)
+        package_logger.propagate = original_pkg_propagate
+        root_logger.handlers[:] = original_root_handlers
+        root_logger.setLevel(original_root_level)

@@ -22,6 +22,7 @@ def _configure_logging() -> logging.Logger:
         handler = logging.StreamHandler(sys.stderr)
         handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
         package_logger.addHandler(handler)
+        package_logger.propagate = False
     return package_logger
 
 
