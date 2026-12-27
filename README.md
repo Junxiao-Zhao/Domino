@@ -60,7 +60,9 @@ from explicit step `kwargs`.
 
 Step `kwargs` values written as `${ctx.some_key}` are resolved at the start of
 each step against the current runtime `ctx`, so later steps can reference values
-stored by earlier steps. There is no bare `${ctx}` interpolation syntax.
+stored by earlier steps. There is no bare `${ctx}` interpolation for the live
+runtime context (OmegaConf resolves bare `${ctx}` statically against the
+initial config node).
 
 Each workflow step mapping only accepts `callable`, `kwargs`, and `return_key`;
 unknown keys (for example, a typo like `kwarg`) raise `DominoConfigError`.

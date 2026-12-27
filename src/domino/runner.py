@@ -20,6 +20,7 @@ from domino.loader import resolve_callable
 logger = logging.getLogger(__name__)
 
 _CTX_INTERPOLATION_PATTERN = re.compile(r"(?<!\\)((?:\\\\)*)\$\{ctx\.([^}:]+)\}")
+_SIMPLE_INTERP_REF = re.compile(r"\$\{([^{}:]+)\}")
 _ALLOWED_STEP_KEYS: frozenset[str] = frozenset({"callable", "kwargs", "return_key"})
 
 
@@ -83,6 +84,30 @@ def _resolve_plain_oc_node(node: Any) -> Any:
     return node
 
 
+def _lookup_plain_mapping_ref(
+    config: Mapping[str, Any],
+    expr: str,
+) -> tuple[bool, Any]:
+    seen: set[str] = set()
+    current_expr = expr
+    while True:
+        if current_expr in seen:
+            return False, None
+        seen.add(current_expr)
+        match = _SIMPLE_INTERP_REF.fullmatch(current_expr)
+        if match is None:
+            return False, None
+        current: Any = config
+        for part in match.group(1).split("."):
+            if not part or not isinstance(current, Mapping) or part not in current:
+                return False, None
+            current = current[part]
+        if isinstance(current, str) and _SIMPLE_INTERP_REF.fullmatch(current):
+            current_expr = current
+            continue
+        return True, current
+
+
 def _parse_initial_config(
     cfg: DictConfig | Mapping[str, Any],
     config: Mapping[str, Any],
@@ -119,61 +144,88 @@ def _parse_initial_config(
         return ctx, auto_bind
 
     oc: Any = None
+    ctx_override: dict[str, Any] | None = None
 
     def _get_oc() -> Any:
         nonlocal oc
         if oc is None:
             oc_input = dict(config)
-            raw_ctx_entry = oc_input.get("ctx")
-            if isinstance(raw_ctx_entry, Mapping) and not isinstance(
-                raw_ctx_entry, dict
-            ):
-                oc_input["ctx"] = dict(raw_ctx_entry)
+            if ctx_override is not None:
+                oc_input["ctx"] = ctx_override
+            else:
+                raw_ctx_entry = oc_input.get("ctx")
+                if isinstance(raw_ctx_entry, Mapping) and not isinstance(
+                    raw_ctx_entry, dict
+                ):
+                    oc_input["ctx"] = dict(raw_ctx_entry)
             oc = OmegaConf.create(oc_input, flags={"allow_objects": True})
         return oc
 
-    ctx = {}
-    raw_ctx = config["ctx"] if "ctx" in config else None
-    if raw_ctx is None:
-        ctx = {}
-    elif _is_omegaconf_string(raw_ctx):
-        try:
-            node = _get_oc()["ctx"]
-        except OmegaConfBaseException as exc:
-            raise DominoConfigError(f"Config ctx failed to resolve: {exc}") from exc
-        if node is None:
-            ctx = {}
-        elif OmegaConf.is_config(node):
-            raw_mapping: Any = OmegaConf.to_container(node, resolve=False)
-            if not isinstance(raw_mapping, Mapping):
+    def _resolve_shallow_mapping(source: Mapping[str, Any]) -> dict[str, Any]:
+        nonlocal ctx_override
+        if isinstance(source, DictConfig):
+            try:
+                resolved = _resolve_oc_node(source)
+            except OmegaConfBaseException as exc:
+                raise DominoConfigError(f"Config ctx failed to resolve: {exc}") from exc
+            if not isinstance(resolved, Mapping):
                 raise DominoConfigError("Config ctx must be a mapping when provided.")
-            for key, value in raw_mapping.items():
-                if _is_omegaconf_string(value):
-                    try:
-                        resolved_value = node[key]
-                    except OmegaConfBaseException as exc:
-                        raise DominoConfigError(
-                            f"Config ctx failed to resolve: {exc}"
-                        ) from exc
-                    ctx[key] = _resolve_plain_oc_node(resolved_value)
-                else:
-                    ctx[key] = value
-        elif isinstance(node, Mapping):
-            ctx = dict(node)
-        else:
-            raise DominoConfigError("Config ctx must be a mapping when provided.")
-    elif isinstance(raw_ctx, Mapping):
-        for key, value in raw_ctx.items():
+            return dict(resolved)
+
+        result: dict[str, Any] = {}
+        for key, value in source.items():
             if _is_omegaconf_string(value):
+                if ctx_override is None and source is not config.get("ctx"):
+                    ctx_override = dict(source)
                 try:
                     resolved_value = _get_oc()["ctx"][key]
                 except OmegaConfBaseException as exc:
                     raise DominoConfigError(
                         f"Config ctx failed to resolve: {exc}"
                     ) from exc
-                ctx[key] = _resolve_plain_oc_node(resolved_value)
+                result[key] = _resolve_plain_oc_node(resolved_value)
             else:
-                ctx[key] = value
+                result[key] = value
+        return result
+
+    ctx = {}
+    raw_ctx = config["ctx"] if "ctx" in config else None
+    if raw_ctx is None:
+        ctx = {}
+    elif _is_omegaconf_string(raw_ctx):
+        found, target = _lookup_plain_mapping_ref(config, raw_ctx)
+        if found and isinstance(target, Mapping):
+            ctx = _resolve_shallow_mapping(target)
+        else:
+            try:
+                node = _get_oc()["ctx"]
+            except OmegaConfBaseException as exc:
+                raise DominoConfigError(f"Config ctx failed to resolve: {exc}") from exc
+            if node is None:
+                ctx = {}
+            elif OmegaConf.is_config(node):
+                raw_mapping: Any = OmegaConf.to_container(node, resolve=False)
+                if not isinstance(raw_mapping, Mapping):
+                    raise DominoConfigError(
+                        "Config ctx must be a mapping when provided."
+                    )
+                for key, value in raw_mapping.items():
+                    if _is_omegaconf_string(value):
+                        try:
+                            resolved_value = node[key]
+                        except OmegaConfBaseException as exc:
+                            raise DominoConfigError(
+                                f"Config ctx failed to resolve: {exc}"
+                            ) from exc
+                        ctx[key] = _resolve_plain_oc_node(resolved_value)
+                    else:
+                        ctx[key] = value
+            elif isinstance(node, Mapping):
+                ctx = _resolve_shallow_mapping(node)
+            else:
+                raise DominoConfigError("Config ctx must be a mapping when provided.")
+    elif isinstance(raw_ctx, Mapping):
+        ctx = _resolve_shallow_mapping(raw_ctx)
     else:
         raise DominoConfigError("Config ctx must be a mapping when provided.")
 
@@ -302,6 +354,10 @@ def _rewrite_ctx_interpolations(value: Any, resolver_name: str) -> Any:
             lambda match: f"{match.group(1)}${{{resolver_name}:{match.group(2)}}}",
             value,
         )
+
+    if isinstance(value, DictConfig):
+        raw = OmegaConf.to_container(value, resolve=False)
+        return _rewrite_ctx_interpolations(raw, resolver_name)
 
     if isinstance(value, Mapping):
         return {

@@ -593,18 +593,19 @@ def test_run_initial_ctx_rejects_invalid_and_missing_values(
         run(cfg)
 
 
+@dataclass
+class DataclassClient:
+    prefix: str
+
+    def fetch(self, value, **kwargs):
+        return f"{self.prefix}:{value}"
+
+
 def test_run_plain_mapping_initial_ctx_preserves_caller_containers_and_identity(
     tmp_path, monkeypatch
 ):
     steps = write_steps(tmp_path)
     monkeypatch.chdir(tmp_path)
-
-    @dataclass
-    class DataclassClient:
-        prefix: str
-
-        def fetch(self, value, **kwargs):
-            return f"{self.prefix}:{value}"
 
     client = DataclassClient(prefix="dc")
     pair = ("left", "right")
@@ -657,14 +658,60 @@ def test_run_plain_mapping_initial_ctx_preserves_caller_containers_and_identity(
 def test_run_plain_mapping_whole_ctx_template_is_shallow(tmp_path, monkeypatch):
     steps = write_steps(tmp_path)
     monkeypatch.chdir(tmp_path)
+    shared = ["${missing}", "${root}/nested"]
+    client = DataclassClient(prefix="tpl")
     cfg = {
         "root": "/tmp/domino",
         "base_ctx": {
             "work_dir": "${root}/out",
-            "items": ["${missing}", "${root}/nested"],
+            "items": shared,
+            "items_alias": shared,
+            "client": client,
             "nested": {"x": "${missing}"},
             "items_copy": "${base_ctx.items}",
         },
+        "ctx": "${base_ctx}",
+        "workflow": {
+            "base": {
+                "callable": f"{steps.name}:make_base",
+                "return_key": "base",
+            },
+            "call_client": {
+                "callable": "ctx:client.fetch",
+                "kwargs": {"value": "${ctx.work_dir}"},
+                "return_key": "fetched",
+            },
+        },
+    }
+
+    ctx = run(cfg)
+
+    assert ctx["work_dir"] == "/tmp/domino/out"
+    assert ctx["items"] is shared
+    assert ctx["items_alias"] is shared
+    assert ctx["client"] is client
+    assert ctx["items"] == ["${missing}", "${root}/nested"]
+    assert ctx["nested"] == {"x": "${missing}"}
+    assert ctx["items_copy"] == ["${missing}", "${root}/nested"]
+    assert ctx["base"] == "/tmp/domino/out/base"
+    assert ctx["fetched"] == "tpl:/tmp/domino/out"
+
+
+def test_run_plain_mapping_whole_ctx_userdict_template_resolves_direct_entries(
+    tmp_path, monkeypatch
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    shared = ["${missing}"]
+    cfg = {
+        "root": "/tmp/domino",
+        "base_ctx": UserDict(
+            {
+                "work_dir": "${root}/out",
+                "items": shared,
+                "items_alias": shared,
+            }
+        ),
         "ctx": "${base_ctx}",
         "workflow": {
             "base": {
@@ -677,10 +724,51 @@ def test_run_plain_mapping_whole_ctx_template_is_shallow(tmp_path, monkeypatch):
     ctx = run(cfg)
 
     assert ctx["work_dir"] == "/tmp/domino/out"
-    assert ctx["items"] == ["${missing}", "${root}/nested"]
-    assert ctx["nested"] == {"x": "${missing}"}
-    assert ctx["items_copy"] == ["${missing}", "${root}/nested"]
+    assert ctx["items"] is shared
+    assert ctx["items_alias"] is shared
     assert ctx["base"] == "/tmp/domino/out/base"
+
+
+@pytest.mark.parametrize("resolved_literal", ["???", "${root}"])
+def test_run_plain_mapping_with_dictconfig_ctx_does_not_reparse_resolver_result(
+    tmp_path, monkeypatch, resolved_literal
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    calls = 0
+
+    def literal_resolver():
+        nonlocal calls
+        calls += 1
+        return resolved_literal
+
+    resolver_name = "test_domino_plain_dc_literal"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        literal_resolver,
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        cfg = {
+            "root": "/tmp/expanded",
+            "ctx": OmegaConf.create({"token": f"${{{resolver_name}:}}"}),
+            "workflow": {
+                "echo": {
+                    "callable": f"{steps.name}:echo",
+                    "kwargs": {"value": "${ctx.token}"},
+                    "return_key": "out",
+                }
+            },
+        }
+
+        ctx = run(cfg)
+
+        assert ctx["token"] == resolved_literal
+        assert ctx["out"] == resolved_literal
+        assert calls == 1
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
 
 
 def test_run_dict_config_whole_ctx_template_resolves_recursively(tmp_path, monkeypatch):

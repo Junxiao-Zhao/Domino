@@ -230,7 +230,8 @@ values raise `DominoConfigError`). Setting `auto_bind_ctx: false` makes data
 flow explicit in YAML by disabling all implicit signature parameter binding from
 `ctx` — including the `ctx` parameter itself. Use `${ctx.some_key}` runtime
 interpolations in step `kwargs` to wire values from `ctx` (there is no bare
-`${ctx}` interpolation syntax).
+`${ctx}` interpolation for the live runtime context; OmegaConf resolves bare
+`${ctx}` statically against the initial config node).
 
 For `module:target`, the `module` part can be an importable Python module or a
 `.py` file path. Relative file paths are resolved from the current working
@@ -277,7 +278,9 @@ steps.
 When `auto_bind_ctx: false`, Domino skips implicit signature binding entirely
 (including the `ctx` parameter) and passes only explicit step `kwargs`. Prefer
 explicit `${ctx.some_key}` wiring in step `kwargs` when you want data flow to
-be fully visible in YAML. There is no bare `${ctx}` interpolation syntax.
+be fully visible in YAML. There is no bare `${ctx}` interpolation for the live
+runtime context (OmegaConf resolves bare `${ctx}` statically against the
+initial config node).
 
 Argument resolution (when `auto_bind_ctx` is `true`, the default):
 
