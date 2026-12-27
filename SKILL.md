@@ -43,22 +43,44 @@ A wrapper is justified only when it adds real behavior: validation,
 transformation, error handling, persistence, or a reusable policy that cannot be
 expressed cleanly through kwargs.
 
-### Keep Step Functions Atomic
+### Choose Step Granularity By Swappability, Not Line Count
 
-A Domino step should represent one conceptual operation at the workflow level.
+A Domino step should mark a swappable component, configuration boundary, or
+independently skippable stage — not an arbitrary line count.
 
-Good examples:
+- **1-line steps are encouraged** when they instantiate a swappable component
+  (subclass, provider, client, model) or bind rich configuration into `ctx` for
+  downstream `ctx:client.fetch` calls, or when they call a complete domain API
+  directly. This eliminates parameter-forwarding wrappers and enables 1-line
+  subclass swaps in YAML:
 
-- Fetch source data.
-- Build an output path.
-- Write raw data.
-- Merge records.
-- Validate a gap.
-- Write a manifest.
-- Summarize a result.
+  ```yaml
+  workflow:
+    init_client:
+      callable: "app.clients:HttpClient"
+      kwargs:
+        base_url: "https://api.example.com"
+        timeout: 30
+      return_key: client
+    fetch_records:
+      callable: "ctx:client.fetch"
+      kwargs:
+        resource: records
+      return_key: records
+  ```
 
-Avoid a single Python function that internally performs a whole workflow such as
-fetch -> transform -> merge -> validate -> persist.
+- **Pack tightly-coupled glue lines into one cohesive Python step function**
+  when they share the same responsibility via transient local variables that
+  would never be swapped or skipped independently (for example, build path +
+  `mkdir` + serialize + write file should be one `persist_dataset` step, not
+  four micro-steps).
+
+Avoid both extremes:
+
+- **Anti-monolith**: do not hide fetch -> transform -> merge -> validate ->
+  persist inside one function.
+- **Anti-micro-fragmentation**: do not split tightly-coupled local glue into
+  tiny single-line steps that cannot be meaningfully swapped or skipped.
 
 ### Use Kwargs For Variation
 
@@ -66,7 +88,7 @@ If two workflow steps differ only by parameters, keep the same callable and pass
 different kwargs.
 
 Common examples include date ranges, entity ids, field lists, provider options,
-calendar policies, output labels, and storage partitions.
+validation policies, output labels, and storage partitions.
 
 Do not create separate wrapper functions or config files for differences that
 are only arguments.
@@ -96,9 +118,9 @@ When a workflow needs a reusable policy, model the policy directly.
 Good:
 
 ```yaml
-callable: "quality:warn_if_gap"
+callable: "policies:apply_rules"
 kwargs:
-  expected_dates: "calendar_provider:expected_dates"
+  rule: "${callable:policies.rules:validate_record}"
 ```
 
 Avoid separate policy functions for each data source unless the behavior is
@@ -140,7 +162,13 @@ Useful architecture tests may guard against:
 Before adding a Domino step, function, or config, ask:
 
 - Can Domino call the real function directly?
-- Is this function hiding multiple workflow steps?
+- Is this function hiding multiple swappable or skippable workflow stages?
+- Are tightly-coupled local glue lines packed into one cohesive step rather than
+  micro-fragmented?
+- Would a 1-line component init step (`return_key: client`) + `ctx:client.fetch`
+  make subclass/config swapping cleaner?
+- Can policy callables be passed with `${callable:...}` instead of duplicating
+  step functions?
 - Is the difference only kwargs?
 - Does this config have the same workflow shape as an existing config?
 - Is this wrapper adding behavior, or only forwarding?
@@ -183,8 +211,16 @@ python -m domino --config-path conf/workflow --config-name my_workflow
 Hydra overrides can follow the known flags:
 
 ```bash
-domino --config-path conf/workflow --config-name my_workflow ++ctx.trade_date=20260524
+domino --config-path conf/workflow --config-name my_workflow ++ctx.batch_id=20260524
+domino --config-path conf/workflow --config-name my_workflow --dry-run
+domino --config-path conf/workflow --config-name my_workflow ~workflow.save
 ```
+
+Use `--dry-run` to validate the composed config via `domino.validate(cfg)` and
+log the validated step plan to `stderr` without running any step (Domino writes
+nothing to `stdout`; validating static `module:target` callables still imports
+those modules). Use Hydra's native `~workflow.<step>` override to skip an
+individual step (Domino does not add an `enabled` step key).
 
 ## Config Pattern
 
@@ -195,7 +231,7 @@ work_dir: /tmp/project-work
 
 ctx:
   work_dir: ${work_dir}
-  trade_date: 20260524
+  batch_id: 20260524
 
 workflow:
   load_data:
@@ -253,8 +289,8 @@ from explicit step `kwargs` first, then fills missing signature parameters from
 Recommended pattern:
 
 ```python
-def load_data(work_dir, trade_date, **kwargs):
-    return {"work_dir": work_dir, "trade_date": trade_date}
+def load_data(work_dir, batch_id, **kwargs):
+    return {"work_dir": work_dir, "batch_id": batch_id}
 
 
 def transform(data, mode="default", **kwargs):
@@ -281,6 +317,18 @@ explicit `${ctx.some_key}` wiring in step `kwargs` when you want data flow to
 be fully visible in YAML. There is no bare `${ctx}` interpolation for the live
 runtime context (OmegaConf resolves bare `${ctx}` statically against the
 initial config node).
+
+Use `${callable:...}` interpolation to inject callables directly in YAML:
+
+- `${callable:module:target}` works in initial `ctx` and in step `kwargs`
+  (including nested dicts/lists), resolved via `resolve_callable`.
+- `${callable:ctx:object.method}` works in step `kwargs` at runtime against
+  live `ctx` (rejected in initial `ctx` with `DominoLoadError`).
+- Resolution is run-scoped (no global OmegaConf `callable` resolver pollution),
+  supports backslash escaping (`\${callable:...}` keeps literal text while
+  `\\${callable:...}` resolves after a literal backslash), and raises
+  `DominoLoadError` with the original spec (and step name inside workflow steps)
+  on load failures.
 
 Argument resolution (when `auto_bind_ctx` is `true`, the default):
 
@@ -323,8 +371,13 @@ def split(value, **kwargs):
 Before handing off a target project workflow, run:
 
 ```bash
+domino --config-path conf/workflow --config-name my_workflow --dry-run
 domino --config-path conf/workflow --config-name my_workflow
 ```
+
+`run()` emits step and workflow elapsed timing as `INFO` logs
+(`Finish step <name> (0.01s).` and `Finished workflow (<n> steps, 0.02s).`),
+which the CLI writes to `stderr`.
 
 If the target project uses tests, add at least one smoke test that runs the
 workflow or calls the step functions with representative `ctx` values.
@@ -334,8 +387,10 @@ Common failures:
 - `DominoLoadError`: the `callable` module path, module name, target path is
   wrong, or the target is not callable.
 - `DominoConfigError`: workflow config shape or `return_key` handling is invalid.
-- `TypeError`: a step function received explicit `kwargs` it does not accept; add
-  `**kwargs` or remove the extra config key.
+- `DominoExecutionError`: a step raised at runtime. On `TypeError`, the error
+  message includes the underlying error, bound kwargs keys, and `auto_bind_ctx`
+  value; for unexpected-keyword errors, add `**kwargs` or remove the extra
+  config key, and otherwise inspect the underlying error.
 
 Do not commit `docs/plans`. Treat plan files as coordination artifacts outside
 the deliverable history.

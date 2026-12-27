@@ -13,7 +13,16 @@ pip install .
 ```bash
 domino --config-path examples/conf --config-name config
 python -m domino --config-path examples/conf --config-name config
+domino --config-path examples/conf --config-name config --dry-run
+domino --config-path examples/conf --config-name config ~workflow.func2
 ```
+
+- `--dry-run` validates the composed config via `domino.validate(cfg)` and logs
+  the validated step plan to `stderr` without running any step (Domino writes
+  nothing to `stdout`; validating static `module:target` callables still imports
+  those modules).
+- Use Hydra's native `~workflow.<step>` override to skip an individual step;
+  `domino` does not add an `enabled` step key.
 
 ## Config
 
@@ -38,7 +47,7 @@ Callable specs support two forms:
 
 - `module:target`: load an importable module or `.py` file path with
   `load_callable`; the `target` side can be a callable attribute name or a
-  dotted attribute path such as `client:pro.trade_cal`.
+  dotted attribute path such as `app.client:api.fetch_records`.
 - `ctx:object.method`: resolve `object` from the runtime `ctx`, then follow the
   dotted attribute path to a callable with `load_context_callable`.
 
@@ -64,6 +73,30 @@ stored by earlier steps. There is no bare `${ctx}` interpolation for the live
 runtime context (OmegaConf resolves bare `${ctx}` statically against the
 initial config node).
 
+Callable objects can also be passed via `${callable:...}` interpolation:
+
+- `${callable:module:target}` works in initial `ctx` and in step `kwargs`
+  (including nested dicts/lists), resolved via `resolve_callable`.
+- `${callable:ctx:object.method}` works in step `kwargs` at runtime against
+  live `ctx` (rejected in initial `ctx` with `DominoLoadError`).
+- Resolution is run-scoped (no global OmegaConf `callable` resolver pollution),
+  supports backslash escaping (`\${callable:...}` keeps literal text while
+  `\\${callable:...}` resolves after a literal backslash), and raises
+  `DominoLoadError` with the original spec (and step name inside workflow steps)
+  on load failures.
+
+`domino.validate(cfg) -> list[str]` validates `auto_bind_ctx`, initial `ctx`
+(including static `${callable:module:target}`), the workflow mapping, step keys
+and `return_key`, loads static `module:target` step callables and static
+`${callable:module:target}` in kwargs, checks non-`ctx` interpolations, and
+syntax-checks `ctx:object.method` and `${ctx.*}` without executing any step.
+
+During execution, `run()` emits step and workflow elapsed timing as `INFO` logs
+(`Finish step <name> (0.01s).` and `Finished workflow (<n> steps, 0.02s).`); the
+CLI routes these logs to `stderr`.
+On `TypeError` during step invocation, `run()` raises `DominoExecutionError`
+including the bound kwargs keys and `auto_bind_ctx` value.
+
 When calling `domino.run(cfg)` from Python with a plain `dict`, initial `ctx`
 resolution is shallow: direct top-level string interpolations (such as
 `work_dir: "${root}/out"`) resolve against `cfg`, while nested Python containers
@@ -79,6 +112,8 @@ sequence result (`str`, `bytes`, and `bytearray` are rejected).
 
 ## Exports
 
-The top-level `domino` package exports `run`, `resolve_callable`,
+The top-level `domino` package exports `run`, `validate`, `resolve_callable`,
 `DominoError`, `DominoConfigError`, `DominoLoadError`, and
 `DominoExecutionError`.
+
+The package includes a PEP 561 `py.typed` marker for downstream type checkers.
