@@ -984,6 +984,31 @@ def test_run_plain_mapping_whole_ctx_resolver_returning_userdict_not_reparsed(
         OmegaConf.clear_resolver(resolver_name)
 
 
+def test_run_plain_mapping_direct_dictconfig_ctx_uses_caller_root_consistently():
+    parent = OmegaConf.create({"outside": "parent", "ctx": {"token": "${outside}"}})
+
+    ctx = run(
+        {
+            "outside": "caller",
+            "ctx": parent.ctx,
+            "workflow": {
+                "live": {
+                    "callable": "pprint:pformat",
+                    "kwargs": {"object": "${ctx.token}"},
+                },
+                "static": {
+                    "callable": "pprint:pformat",
+                    "kwargs": {"object": "${ctx}"},
+                },
+            },
+        }
+    )
+
+    assert ctx["token"] == "caller"
+    assert ctx["live"] == "'caller'"
+    assert ctx["static"] == "{'token': 'caller'}"
+
+
 def test_run_plain_mapping_direct_dictconfig_ctx_oneshot_resolver_called_once():
     remaining = ["only"]
     resolver_name = "test_domino_consume_oneshot"

@@ -189,7 +189,7 @@ def _parse_initial_config(
         ctx = {}
     elif isinstance(raw_ctx, DictConfig):
         try:
-            resolved_dc = _resolve_oc_node(raw_ctx)
+            resolved_dc = _resolve_oc_node(_get_oc()["ctx"])
         except OmegaConfBaseException as exc:
             raise DominoConfigError(f"Config ctx failed to resolve: {exc}") from exc
         if not isinstance(resolved_dc, Mapping):
