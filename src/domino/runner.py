@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf
 from omegaconf.errors import OmegaConfBaseException
 
 from domino.context import (
@@ -35,7 +35,7 @@ def run(cfg: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
     ctx, auto_bind_ctx = _parse_initial_config(cfg, config)
 
     step_state: dict[str, Any] = {"step_name": None}
-    runtime_cfg, resolver_name = _runtime_config(config, ctx, step_state)
+    runtime_cfg, resolver_names = _runtime_config(config, ctx, step_state)
     try:
         workflow = _workflow(runtime_cfg)
         for step_name in workflow:
@@ -62,7 +62,8 @@ def run(cfg: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
             _store_validated_result(ctx, str(step_name), result, step.return_key)
             logger.info("Finish step %s.", step_name)
     finally:
-        OmegaConf.clear_resolver(resolver_name)
+        for resolver_name in resolver_names:
+            OmegaConf.clear_resolver(resolver_name)
 
     return ctx
 
@@ -83,7 +84,7 @@ def _resolve_plain_oc_node(node: Any) -> Any:
     return node
 
 
-def _source_mapping_at_node_path(
+def _source_at_node_path(
     config: Mapping[str, Any],
     node: DictConfig,
 ) -> Mapping[str, Any] | None:
@@ -98,13 +99,26 @@ def _source_mapping_at_node_path(
     parts.reverse()
     target: Any = config
     for part in parts:
-        if isinstance(target, DictConfig) or not isinstance(target, Mapping):
+        if isinstance(target, DictConfig):
+            if part not in target.keys() or OmegaConf.is_interpolation(target, part):
+                return None
+            target = target[part]
+        elif isinstance(target, Mapping):
+            if part not in target:
+                return None
+            target = target[part]
+        elif isinstance(target, (list, tuple, ListConfig)) and isinstance(part, int):
+            if not (-len(target) <= part < len(target)):
+                return None
+            if isinstance(target, ListConfig) and OmegaConf.is_interpolation(
+                target, part
+            ):
+                return None
+            target = target[part]
+        else:
             return None
-        if part not in target:
-            return None
-        target = target[part]
 
-    if isinstance(target, Mapping) and not isinstance(target, DictConfig):
+    if isinstance(target, Mapping):
         return target
     return None
 
@@ -197,8 +211,20 @@ def _parse_initial_config(
         if node is None:
             ctx = {}
         elif isinstance(node, DictConfig):
-            source = _source_mapping_at_node_path(config, node)
-            if source is not None:
+            source = _source_at_node_path(config, node)
+            if isinstance(source, DictConfig):
+                try:
+                    resolved_source = _resolve_oc_node(source)
+                except OmegaConfBaseException as exc:
+                    raise DominoConfigError(
+                        f"Config ctx failed to resolve: {exc}"
+                    ) from exc
+                if not isinstance(resolved_source, Mapping):
+                    raise DominoConfigError(
+                        "Config ctx must be a mapping when provided."
+                    )
+                ctx = dict(resolved_source)
+            elif source is not None:
                 ctx = _resolve_shallow_entries(source, lambda: node)
             else:
                 try:
@@ -212,21 +238,8 @@ def _parse_initial_config(
                         "Config ctx must be a mapping when provided."
                     )
                 ctx = dict(resolved_node)
-        elif isinstance(node, dict):
-            ctx = dict(node)
         elif isinstance(node, Mapping):
-            entry_oc: Any = None
-
-            def _get_entry_oc() -> Any:
-                nonlocal entry_oc
-                if entry_oc is None:
-                    entry_oc = OmegaConf.create(
-                        {**config, "ctx": dict(node)},
-                        flags={"allow_objects": True},
-                    )
-                return entry_oc["ctx"]
-
-            ctx = _resolve_shallow_entries(node, _get_entry_oc)
+            ctx = dict(node)
         else:
             raise DominoConfigError("Config ctx must be a mapping when provided.")
     else:
@@ -266,12 +279,17 @@ def _runtime_config(
     config: Mapping[str, Any],
     ctx: Mapping[str, Any],
     step_state: Mapping[str, Any],
-) -> tuple[Any, str]:
+) -> tuple[Any, tuple[str, ...]]:
     resolver_name = f"_domino_ctx_{id(ctx)}"
+    embedded_resolver_name = f"_domino_embedded_{id(ctx)}"
+    embedded_nodes: list[DictConfig | ListConfig] = []
 
     def resolve_ctx_reference(path: str) -> Any:
         step_name = step_state["step_name"]
         return _select_ctx_value(ctx, path, step_name)
+
+    def resolve_embedded_config(index: str) -> Any:
+        return _resolve_oc_node(embedded_nodes[int(index)])
 
     OmegaConf.register_new_resolver(
         resolver_name,
@@ -279,14 +297,29 @@ def _runtime_config(
         replace=True,
         use_cache=False,
     )
+    registered_names: list[str] = [resolver_name]
     try:
-        runtime_config = _rewrite_ctx_interpolations(config, resolver_name)
+        runtime_config = _rewrite_ctx_interpolations(
+            config,
+            resolver_name,
+            embedded_resolver_name,
+            embedded_nodes,
+        )
+        if embedded_nodes:
+            OmegaConf.register_new_resolver(
+                embedded_resolver_name,
+                resolve_embedded_config,
+                replace=True,
+                use_cache=False,
+            )
+            registered_names.append(embedded_resolver_name)
         runtime_cfg = OmegaConf.create(runtime_config, flags={"allow_objects": True})
     except Exception:
-        OmegaConf.clear_resolver(resolver_name)
+        for name in registered_names:
+            OmegaConf.clear_resolver(name)
         raise
 
-    return runtime_cfg, resolver_name
+    return runtime_cfg, tuple(registered_names)
 
 
 def _resolve_step(runtime_cfg: Any, step_name: Any) -> _StepSpec:
@@ -351,24 +384,75 @@ def _resolve_step(runtime_cfg: Any, step_name: Any) -> _StepSpec:
     )
 
 
-def _rewrite_ctx_interpolations(value: Any, resolver_name: str) -> Any:
+def _contains_ctx_interpolation(value: Any) -> bool:
+    if isinstance(value, str):
+        return _CTX_INTERPOLATION_PATTERN.search(value) is not None
+    if isinstance(value, Mapping):
+        return any(_contains_ctx_interpolation(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_ctx_interpolation(item) for item in value)
+    return False
+
+
+def _rewrite_ctx_interpolations(
+    value: Any,
+    resolver_name: str,
+    embedded_resolver_name: str,
+    embedded_nodes: list[DictConfig | ListConfig],
+) -> Any:
     if isinstance(value, str):
         return _CTX_INTERPOLATION_PATTERN.sub(
             lambda match: f"{match.group(1)}${{{resolver_name}:{match.group(2)}}}",
             value,
         )
 
+    if isinstance(value, (DictConfig, ListConfig)):
+        raw = OmegaConf.to_container(value, resolve=False)
+        if _contains_ctx_interpolation(raw):
+            return _rewrite_ctx_interpolations(
+                raw,
+                resolver_name,
+                embedded_resolver_name,
+                embedded_nodes,
+            )
+        if value._parent is not None:
+            index = len(embedded_nodes)
+            embedded_nodes.append(value)
+            return f"${{{embedded_resolver_name}:{index}}}"
+        return value
+
     if isinstance(value, Mapping):
         return {
-            key: _rewrite_ctx_interpolations(item, resolver_name)
+            key: _rewrite_ctx_interpolations(
+                item,
+                resolver_name,
+                embedded_resolver_name,
+                embedded_nodes,
+            )
             for key, item in value.items()
         }
 
     if isinstance(value, list):
-        return [_rewrite_ctx_interpolations(item, resolver_name) for item in value]
+        return [
+            _rewrite_ctx_interpolations(
+                item,
+                resolver_name,
+                embedded_resolver_name,
+                embedded_nodes,
+            )
+            for item in value
+        ]
 
     if isinstance(value, tuple):
-        return tuple(_rewrite_ctx_interpolations(item, resolver_name) for item in value)
+        return tuple(
+            _rewrite_ctx_interpolations(
+                item,
+                resolver_name,
+                embedded_resolver_name,
+                embedded_nodes,
+            )
+            for item in value
+        )
 
     return value
 

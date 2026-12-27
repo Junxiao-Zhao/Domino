@@ -697,11 +697,7 @@ def test_run_plain_mapping_whole_ctx_template_is_shallow(tmp_path, monkeypatch):
     assert ctx["fetched"] == "tpl:/tmp/domino/out"
 
 
-def test_run_plain_mapping_whole_ctx_userdict_template_resolves_direct_entries(
-    tmp_path, monkeypatch
-):
-    steps = write_steps(tmp_path)
-    monkeypatch.chdir(tmp_path)
+def test_run_plain_mapping_whole_ctx_userdict_template_preserves_opaque_entries():
     shared = ["${missing}"]
     cfg = {
         "root": "/tmp/domino",
@@ -713,20 +709,14 @@ def test_run_plain_mapping_whole_ctx_userdict_template_resolves_direct_entries(
             }
         ),
         "ctx": "${base_ctx}",
-        "workflow": {
-            "base": {
-                "callable": f"{steps.name}:make_base",
-                "return_key": "base",
-            }
-        },
+        "workflow": {},
     }
 
     ctx = run(cfg)
 
-    assert ctx["work_dir"] == "/tmp/domino/out"
+    assert ctx["work_dir"] == "${root}/out"
     assert ctx["items"] is shared
     assert ctx["items_alias"] is shared
-    assert ctx["base"] == "/tmp/domino/out/base"
 
 
 @pytest.mark.parametrize("resolved_literal", ["???", "${root}"])
@@ -766,6 +756,7 @@ def test_run_plain_mapping_with_dictconfig_ctx_does_not_reparse_resolver_result(
 
         assert ctx["token"] == resolved_literal
         assert ctx["out"] == resolved_literal
+        assert calls == 1
     finally:
         OmegaConf.clear_resolver(resolver_name)
 
@@ -869,6 +860,139 @@ def test_run_plain_mapping_embedded_dictconfig_template_uses_first_resolver_resu
         )
 
         assert ctx == {"value": 1}
+        assert calls == 1
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
+
+
+def test_run_plain_mapping_list_indexed_template_preserves_identity_and_literals():
+    shared = ["${unused}"]
+    client = DataclassClient(prefix="lst")
+    cfg = {
+        "root": "/tmp/domino",
+        "templates": [
+            {
+                "work_dir": "${root}/out",
+                "a": shared,
+                "b": shared,
+                "client": client,
+            }
+        ],
+        "ctx": "${templates[0]}",
+        "workflow": {},
+    }
+
+    ctx = run(cfg)
+
+    assert ctx["work_dir"] == "/tmp/domino/out"
+    assert ctx["a"] is shared
+    assert ctx["b"] is shared
+    assert ctx["client"] is client
+    assert ctx["a"] == ["${unused}"]
+
+
+def test_run_plain_mapping_embedded_dictconfig_template_uses_original_root():
+    root = OmegaConf.create(
+        {
+            "outside": "parent",
+            "base": {"inner": {"token": "${outside}"}},
+        }
+    )
+
+    ctx_with_outer = run(
+        {
+            "outside": "different",
+            "base": root.base,
+            "ctx": "${base.inner}",
+            "workflow": {},
+        }
+    )
+    ctx_without_outer = run(
+        {
+            "base": root.base,
+            "ctx": "${base.inner}",
+            "workflow": {},
+        }
+    )
+
+    assert ctx_with_outer == {"token": "parent"}
+    assert ctx_without_outer == {"token": "parent"}
+
+
+@pytest.mark.parametrize("resolved_literal", ["???", "${outside}"])
+def test_run_plain_mapping_embedded_dictconfig_kwargs_resolver_not_reparsed(
+    resolved_literal,
+):
+    resolver_name = "test_domino_embedded_kw_literal"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        lambda: resolved_literal,
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        kwargs = OmegaConf.create({"object": f"${{{resolver_name}:}}"})
+        ctx = run(
+            {
+                "outside": "expanded",
+                "workflow": {
+                    "result": {
+                        "callable": "pprint:pformat",
+                        "kwargs": kwargs,
+                    }
+                },
+            }
+        )
+
+        assert ctx["result"] == repr(resolved_literal)
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
+
+
+@pytest.mark.parametrize("resolved_literal", ["???", "${outside}"])
+def test_run_plain_mapping_whole_ctx_resolver_returning_userdict_not_reparsed(
+    resolved_literal,
+):
+    resolver_name = "test_domino_make_userdict"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        lambda: UserDict({"token": resolved_literal}),
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        ctx = run(
+            {
+                "outside": "root",
+                "ctx": f"${{{resolver_name}:}}",
+                "workflow": {},
+            }
+        )
+
+        assert ctx == {"token": resolved_literal}
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
+
+
+def test_run_plain_mapping_direct_dictconfig_ctx_oneshot_resolver_called_once():
+    remaining = ["only"]
+    resolver_name = "test_domino_consume_oneshot"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        lambda: remaining.pop(),
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        ctx = run(
+            {
+                "ctx": OmegaConf.create({"token": f"${{{resolver_name}:}}"}),
+                "workflow": {},
+            }
+        )
+
+        assert ctx == {"token": "only"}
+        assert remaining == []
     finally:
         OmegaConf.clear_resolver(resolver_name)
 
