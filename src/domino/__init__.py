@@ -7,7 +7,7 @@ from domino.exceptions import (
     DominoLoadError,
 )
 from domino.loader import resolve_callable
-from domino.runner import run
+from domino.runner import run, validate
 
 __all__ = [
     "DominoConfigError",
@@ -16,4 +16,5 @@ __all__ = [
     "DominoLoadError",
     "resolve_callable",
     "run",
+    "validate",
 ]
