@@ -1,14 +1,19 @@
 import logging
+import re
 import textwrap
+import threading
 from collections import UserDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import pytest
 from omegaconf import OmegaConf
+from omegaconf.basecontainer import BaseContainer
 
-from domino.exceptions import DominoConfigError, DominoExecutionError
-from domino.runner import run
+from domino import runner as runner_module
+from domino.exceptions import DominoConfigError, DominoExecutionError, DominoLoadError
+from domino.runner import run, validate
 
 
 def write_steps(tmp_path):
@@ -108,14 +113,15 @@ def test_run_executes_workflow_in_order_and_returns_final_ctx(
         "missing": None,
     }
     assert capsys.readouterr().out == ""
-    assert [record.getMessage() for record in caplog.records] == [
-        "Start running step func1...",
-        "Finish step func1.",
-        "Start running step func2...",
-        "Finish step func2.",
-        "Start running step func3...",
-        "Finish step func3.",
-    ]
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 7
+    assert messages[0] == "Start running step func1..."
+    assert re.fullmatch(r"Finish step func1 \(\d+\.\d{2}s\)\.", messages[1])
+    assert messages[2] == "Start running step func2..."
+    assert re.fullmatch(r"Finish step func2 \(\d+\.\d{2}s\)\.", messages[3])
+    assert messages[4] == "Start running step func3..."
+    assert re.fullmatch(r"Finish step func3 \(\d+\.\d{2}s\)\.", messages[5])
+    assert re.fullmatch(r"Finished workflow \(3 steps, \d+\.\d{2}s\)\.", messages[6])
 
 
 def test_run_requires_workflow_mapping():
@@ -1366,3 +1372,930 @@ def test_run_validates_malformed_return_key_before_executing_callable(
         run(cfg)
 
     assert not marker.exists()
+
+
+def _domino_resolver_names() -> list[str]:
+    return [
+        name
+        for name in BaseContainer._resolvers
+        if name.startswith(("_domino_ctx_", "_domino_callable_"))
+    ]
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+def test_run_resolves_callable_interpolation_in_initial_ctx(use_dict_config):
+    raw_cfg = {
+        "ctx": {
+            "length_fn": "${callable:builtins:len}",
+        },
+        "workflow": {
+            "measure": {
+                "callable": "pprint:pformat",
+                "kwargs": {"object": "${ctx.length_fn}"},
+            }
+        },
+    }
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+
+    ctx = run(cfg)
+
+    assert ctx["length_fn"] is len
+    assert ctx["measure"] == repr(len)
+    assert not _domino_resolver_names()
+
+
+def test_run_plain_mapping_initial_ctx_nested_callable_preserves_opaque_siblings():
+    untouched = ["${missing}"]
+    opaque = object()
+    inner_bundle = ["${callable:builtins:len}", "${missing}"]
+    cfg = {
+        "bundle_ref": {
+            "fn": "${callable:builtins:sum}",
+            "opaque_ref": "${missing}",
+        },
+        "ctx": {
+            "nested": {
+                "bundle": inner_bundle,
+                "untouched": untouched,
+                "opaque": opaque,
+            },
+            "alias_bundle": "${bundle_ref}",
+        },
+        "workflow": {},
+    }
+
+    ctx = run(cfg)
+
+    assert ctx["nested"]["bundle"] == [len, "${missing}"]
+    assert ctx["nested"]["untouched"] is untouched
+    assert ctx["nested"]["opaque"] is opaque
+    assert ctx["alias_bundle"] == {"fn": sum, "opaque_ref": "${missing}"}
+    assert inner_bundle == ["${callable:builtins:len}", "${missing}"]
+    assert "_domino_callable_" not in repr(ctx)
+    assert not _domino_resolver_names()
+
+
+def test_run_dict_config_warm_cache_preserves_opaque_object_and_lock(
+    tmp_path, monkeypatch
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    opaque = object()
+    lock = threading.Lock()
+    obj_calls = 0
+    lock_calls = 0
+
+    def get_obj():
+        nonlocal obj_calls
+        obj_calls += 1
+        return opaque
+
+    def get_lock():
+        nonlocal lock_calls
+        lock_calls += 1
+        return lock
+
+    obj_resolver = "test_domino_warm_obj"
+    lock_resolver = "test_domino_warm_lock"
+    OmegaConf.register_new_resolver(obj_resolver, get_obj, replace=True, use_cache=True)
+    OmegaConf.register_new_resolver(
+        lock_resolver, get_lock, replace=True, use_cache=True
+    )
+    try:
+        root = OmegaConf.create(
+            {
+                "cached_obj": f"${{{obj_resolver}:}}",
+                "cached_lock": f"${{{lock_resolver}:}}",
+                "unrelated_callable": "${callable:builtins:len}",
+                "job": {
+                    "ctx": {
+                        "obj": "${cached_obj}",
+                        "lock": "${cached_lock}",
+                    },
+                    "workflow": {
+                        "echo": {
+                            "callable": f"{steps.name}:echo",
+                            "kwargs": {"value": "${ctx.obj}"},
+                            "return_key": "echoed",
+                        }
+                    },
+                },
+            }
+        )
+        assert root["cached_obj"] is opaque
+        assert root["cached_lock"] is lock
+
+        ctx = run(root.job)
+
+        assert obj_calls == 1
+        assert lock_calls == 1
+        assert ctx["obj"] is opaque
+        assert ctx["lock"] is lock
+        assert ctx["echoed"] is opaque
+        assert (
+            root._get_node("unrelated_callable")._value() == "${callable:builtins:len}"
+        )
+        assert not _domino_resolver_names()
+    finally:
+        OmegaConf.clear_resolver(obj_resolver)
+        OmegaConf.clear_resolver(lock_resolver)
+
+
+def test_run_structured_dict_config_interpolated_ctx_uses_scoped_callable_resolver():
+    @dataclass
+    class StructuredCfg:
+        ctx: dict[str, Any] = field(default_factory=dict)
+        workflow: dict[str, Any] = field(default_factory=dict)
+
+    OmegaConf.register_new_resolver(
+        "callable",
+        lambda *args: sum,
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        cfg = OmegaConf.structured(StructuredCfg)
+        cfg["ctx"] = "${oc.select:missing,{fn:${callable:builtins:len}}}"
+
+        ctx = run(cfg)
+
+        assert ctx == {"fn": len}
+        assert OmegaConf.has_resolver("callable")
+        probe = OmegaConf.create({"x": "${callable:builtins:len}"})
+        assert probe["x"] is sum
+        assert not _domino_resolver_names()
+    finally:
+        OmegaConf.clear_resolver("callable")
+
+
+def test_run_resolves_callable_interpolation_in_step_kwargs_direct_nested_indirect(
+    tmp_path, monkeypatch
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = OmegaConf.create(
+        {
+            "ctx": {},
+            "fn_ref": "${callable:builtins:len}",
+            "workflow": {
+                "direct": {
+                    "callable": f"{steps.name}:echo",
+                    "kwargs": {"value": "${callable:builtins:len}"},
+                    "return_key": "direct",
+                },
+                "nested": {
+                    "callable": f"{steps.name}:echo",
+                    "kwargs": {
+                        "value": {
+                            "items": ["${callable:builtins:sum}", "${fn_ref}"],
+                        }
+                    },
+                    "return_key": "nested",
+                },
+                "indirect": {
+                    "callable": f"{steps.name}:echo",
+                    "kwargs": {"value": "${fn_ref}"},
+                    "return_key": "indirect",
+                },
+            },
+        }
+    )
+
+    ctx = run(cfg)
+
+    assert ctx["direct"] is len
+    assert ctx["nested"] == {"items": [sum, len]}
+    assert ctx["indirect"] is len
+
+
+def test_run_resolves_ctx_callable_interpolation_dynamically_across_steps(
+    tmp_path, monkeypatch
+):
+    steps = tmp_path / "dyn_steps.py"
+    steps.write_text(
+        textwrap.dedent(
+            """
+            class Greeter:
+                def __init__(self, prefix):
+                    self.prefix = prefix
+
+                def greet(self, name):
+                    return f"{self.prefix}:{name}"
+
+            def make_greeter(prefix, **kwargs):
+                return Greeter(prefix)
+
+            def apply_fn(fn, value, **kwargs):
+                return fn(value)
+
+            def apply_nested(payload, value, **kwargs):
+                return payload["fns"][0](value)
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    cfg = OmegaConf.create(
+        {
+            "ctx": {},
+            "greeter_fn": "${callable:ctx:greeter.greet}",
+            "workflow": {
+                "g1": {
+                    "callable": f"{steps.name}:make_greeter",
+                    "kwargs": {"prefix": "hi"},
+                    "return_key": "greeter",
+                },
+                "call1": {
+                    "callable": f"{steps.name}:apply_fn",
+                    "kwargs": {"fn": "${callable:ctx:greeter.greet}", "value": "Ada"},
+                    "return_key": "r1",
+                },
+                "g2": {
+                    "callable": f"{steps.name}:make_greeter",
+                    "kwargs": {"prefix": "yo"},
+                    "return_key": "greeter",
+                },
+                "call2": {
+                    "callable": f"{steps.name}:apply_fn",
+                    "kwargs": {"fn": "${greeter_fn}", "value": "Bob"},
+                    "return_key": "r2",
+                },
+                "call3": {
+                    "callable": f"{steps.name}:apply_nested",
+                    "kwargs": {
+                        "payload": {"fns": ["${greeter_fn}"]},
+                        "value": "Eve",
+                    },
+                    "return_key": "r3",
+                },
+            },
+        }
+    )
+
+    ctx = run(cfg)
+
+    assert ctx["r1"] == "hi:Ada"
+    assert ctx["r2"] == "yo:Bob"
+    assert ctx["r3"] == "yo:Eve"
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (r"\${callable:builtins:len}", "${callable:builtins:len}"),
+        (r"\\${callable:builtins:len}", rf"\{len}"),
+        (r"\\\${callable:builtins:len}", r"\${callable:builtins:len}"),
+        (r"\\\\${callable:builtins:len}", rf"\\{len}"),
+        (r"\${callable:bad:missing}", "${callable:bad:missing}"),
+        (r"\${callable:\${mod}:fn}", "${callable:${mod}:fn}"),
+        (r"\${callable:${mod}:fn}", "${callable:builtins:fn}"),
+    ],
+)
+def test_run_handles_backslash_escaped_callable_interpolations(
+    tmp_path, monkeypatch, raw_value, expected
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = OmegaConf.create(
+        {
+            "mod": "builtins",
+            "ctx": {},
+            "workflow": {
+                "echo": {
+                    "callable": f"{steps.name}:echo",
+                    "kwargs": {"value": raw_value},
+                    "return_key": "echoed",
+                },
+            },
+        }
+    )
+
+    ctx = run(cfg)
+
+    assert ctx["echoed"] == expected
+
+
+@pytest.mark.parametrize("pre_register", [False, True])
+def test_global_callable_resolver_is_never_polluted_and_scoped_resolvers_cleared(
+    tmp_path, monkeypatch, pre_register
+):
+    sentinel = object()
+    steps = tmp_path / "inspect_resolver.py"
+    steps.write_text(
+        textwrap.dedent(
+            """
+            from omegaconf import OmegaConf
+
+            def check(**kwargs):
+                return OmegaConf.has_resolver("callable")
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    if pre_register:
+        OmegaConf.register_new_resolver(
+            "callable",
+            lambda *args: sentinel,
+            replace=True,
+            use_cache=False,
+        )
+    try:
+        cfg = OmegaConf.create(
+            {
+                "ctx": {"fn": "${callable:builtins:len}"},
+                "workflow": {
+                    "check": {
+                        "callable": f"{steps.name}:check",
+                        "return_key": "had_global",
+                    }
+                },
+            }
+        )
+
+        assert validate(cfg) == ["check"]
+        assert OmegaConf.has_resolver("callable") is pre_register
+        assert not _domino_resolver_names()
+
+        ctx = run(cfg)
+        assert ctx["fn"] is len
+        assert ctx["had_global"] is pre_register
+        assert OmegaConf.has_resolver("callable") is pre_register
+        assert not _domino_resolver_names()
+
+        if pre_register:
+            assert OmegaConf.create({"x": "${callable:ignored}"})["x"] is sentinel
+
+        failing_cfg = OmegaConf.create(
+            {
+                "ctx": {},
+                "workflow": {
+                    "boom": {
+                        "callable": "no_such_module_domino:missing",
+                    }
+                },
+            }
+        )
+        with pytest.raises(DominoLoadError, match="boom"):
+            run(failing_cfg)
+        with pytest.raises(DominoLoadError, match="boom"):
+            validate(failing_cfg)
+        assert OmegaConf.has_resolver("callable") is pre_register
+        assert not _domino_resolver_names()
+    finally:
+        if pre_register:
+            OmegaConf.clear_resolver("callable")
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+def test_run_rejects_ctx_callable_in_initial_ctx_with_load_error(use_dict_config):
+    raw_cfg = {
+        "ctx": {"fn": "${callable:ctx:obj.method}"},
+        "workflow": {},
+    }
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+
+    with pytest.raises(DominoLoadError, match=r"ctx:obj\.method"):
+        run(cfg)
+    assert not _domino_resolver_names()
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+def test_run_rejects_invalid_callable_spec_in_initial_ctx_with_load_error(
+    use_dict_config,
+):
+    raw_cfg = {
+        "ctx": {"fn": "${callable:no_such_module_domino:missing}"},
+        "workflow": {},
+    }
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+
+    with pytest.raises(DominoLoadError, match="no_such_module_domino:missing"):
+        run(cfg)
+    assert not _domino_resolver_names()
+
+
+def test_run_rejects_invalid_callable_spec_in_step_kwargs_with_step_name():
+    cfg = OmegaConf.create(
+        {
+            "ctx": {},
+            "workflow": {
+                "load_step": {
+                    "callable": "pprint:pformat",
+                    "kwargs": {"object": "${callable:no_such_module_domino:missing}"},
+                }
+            },
+        }
+    )
+
+    with pytest.raises(
+        DominoLoadError, match=r"load_step.*no_such_module_domino:missing"
+    ):
+        run(cfg)
+    assert not _domino_resolver_names()
+
+
+def test_run_rejects_missing_runtime_ctx_callable_with_step_name():
+    cfg = OmegaConf.create(
+        {
+            "ctx": {},
+            "workflow": {
+                "dyn_step": {
+                    "callable": "pprint:pformat",
+                    "kwargs": {"object": "${callable:ctx:missing.fn}"},
+                }
+            },
+        }
+    )
+
+    with pytest.raises(DominoLoadError, match=r"dyn_step.*ctx:missing\.fn"):
+        run(cfg)
+    assert not _domino_resolver_names()
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "${callable:}",
+        "${callable:123}",
+        "${callable:a,b}",
+    ],
+)
+@pytest.mark.parametrize("in_step", [False, True])
+def test_run_rejects_malformed_callable_interpolation_args(expr, in_step):
+    if in_step:
+        cfg = OmegaConf.create(
+            {
+                "ctx": {},
+                "workflow": {
+                    "bad_arg": {
+                        "callable": "pprint:pformat",
+                        "kwargs": {"object": expr},
+                    }
+                },
+            }
+        )
+        pattern = "bad_arg"
+    else:
+        cfg = OmegaConf.create({"ctx": {"fn": expr}, "workflow": {}})
+        pattern = "callable interpolation"
+
+    with pytest.raises(DominoLoadError, match=pattern):
+        run(cfg)
+    assert not _domino_resolver_names()
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+def test_validate_accepts_valid_workflow_without_executing_steps(
+    tmp_path, monkeypatch, use_dict_config
+):
+    marker = tmp_path / "executed.txt"
+    steps = tmp_path / "val_steps.py"
+    steps.write_text(
+        textwrap.dedent(
+            f"""
+            from pathlib import Path
+
+            def side_effect(**kwargs):
+                Path({str(marker)!r}).write_text("ran", encoding="utf-8")
+                raise RuntimeError("must not run")
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    raw_cfg = {
+        "ctx": {"init_fn": "${callable:builtins:len}"},
+        "workflow": {
+            "first": {
+                "callable": f"{steps.name}:side_effect",
+                "kwargs": {
+                    "future": "${ctx.later}",
+                    "out": "${ctx.dir}/file.txt",
+                    "static_fn": "${callable:builtins:len}",
+                    "ctx_fn": "${callable:ctx:client.fetch}",
+                    "dyn_fn": "${callable:${ctx.spec}}",
+                },
+                "return_key": ["a", "${ctx.rk}"],
+            },
+            "second": {
+                "callable": "ctx:client.fetch",
+                "kwargs": "${ctx.dynamic_kwargs}",
+                "return_key": "${ctx.out_key}",
+            },
+            "third": {
+                "callable": "${ctx.spec}",
+                "return_key": "later",
+            },
+        },
+    }
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+
+    assert validate(cfg) == ["first", "second", "third"]
+    assert not marker.exists()
+    assert not _domino_resolver_names()
+
+
+def test_validate_empty_workflow_returns_empty_list():
+    assert validate({"workflow": {}}) == []
+    assert validate(OmegaConf.create({"workflow": {}})) == []
+
+
+def test_validate_dict_config_does_not_populate_caller_cold_resolver_cache():
+    calls = 0
+
+    def cached_value():
+        nonlocal calls
+        calls += 1
+        return calls
+
+    resolver_name = "test_domino_validate_cold_cache"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        cached_value,
+        replace=True,
+        use_cache=True,
+    )
+    try:
+        cfg = OmegaConf.create(
+            {
+                "ctx": {"x": f"${{{resolver_name}:}}"},
+                "workflow": {
+                    "show": {
+                        "callable": "pprint:pformat",
+                        "kwargs": {"object": "${ctx.x}"},
+                    }
+                },
+            }
+        )
+
+        assert validate(cfg) == ["show"]
+        assert dict(cfg._metadata.resolver_cache) == {}
+
+        ctx = run(cfg)
+        assert ctx["x"] == 2
+        assert calls == 2
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
+
+
+@pytest.mark.parametrize(
+    ("bad_cfg", "exc_type", "pattern"),
+    [
+        (["not", "a", "mapping"], DominoConfigError, "mapping"),
+        ({"auto_bind_ctx": "no", "workflow": {}}, DominoConfigError, "auto_bind_ctx"),
+        ({"ctx": "bad", "workflow": {}}, DominoConfigError, "ctx"),
+        ({"ctx": {"a": "${missing}"}, "workflow": {}}, DominoConfigError, "ctx"),
+        ({"ctx": {}}, DominoConfigError, "workflow"),
+        ({"workflow": "not-a-map"}, DominoConfigError, "workflow"),
+        (
+            {"workflow": {"s": {"callable": "builtins:len", "extra": 1}}},
+            DominoConfigError,
+            r"s.*extra",
+        ),
+        ({"workflow": {"s": {}}}, DominoConfigError, r"s.*callable"),
+        (
+            {"workflow": {"s": {"callable": "builtins:len", "kwargs": []}}},
+            DominoConfigError,
+            r"s.*kwargs",
+        ),
+        (
+            {"workflow": {"s": {"callable": "builtins:len", "return_key": ""}}},
+            DominoConfigError,
+            "s",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {"callable": "builtins:len", "kwargs": {"x": "${missing}"}}
+                }
+            },
+            DominoConfigError,
+            "s",
+        ),
+        (
+            {"workflow": {"s": {"callable": "builtins:len", "kwargs": {"x": "???"}}}},
+            DominoConfigError,
+            "s",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {"callable": "builtins:len", "kwargs": {"x": "${ctx.}"}}
+                }
+            },
+            DominoConfigError,
+            r"s.*ctx\.",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {"callable": "builtins:len", "kwargs": {"x": "${ctx..a}"}}
+                }
+            },
+            DominoConfigError,
+            r"s.*ctx\.\.a",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {"callable": "builtins:len", "kwargs": {"x": "${ctx.a.}"}}
+                }
+            },
+            DominoConfigError,
+            r"s.*ctx\.a\.",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {"callable": "builtins:len", "kwargs": {"x": "${ctx.a..b}"}}
+                }
+            },
+            DominoConfigError,
+            r"s.*ctx\.a\.\.b",
+        ),
+        (
+            {"workflow": {"s": {"callable": "no_such_module_domino:missing"}}},
+            DominoLoadError,
+            r"s.*no_such_module_domino:missing",
+        ),
+        (
+            {
+                "ctx": {"fn": "${callable:no_such_module_domino:missing}"},
+                "workflow": {},
+            },
+            DominoLoadError,
+            "no_such_module_domino:missing",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {
+                        "callable": "builtins:len",
+                        "kwargs": {"x": "${callable:no_such_module_domino:missing}"},
+                    }
+                }
+            },
+            DominoLoadError,
+            r"s.*no_such_module_domino:missing",
+        ),
+        (
+            {"workflow": {"s": {"callable": "ctx:"}}},
+            DominoLoadError,
+            r"s.*ctx:",
+        ),
+        (
+            {"workflow": {"s": {"callable": "ctx:.a"}}},
+            DominoLoadError,
+            r"s.*ctx:\.a",
+        ),
+        (
+            {"workflow": {"s": {"callable": "ctx:a."}}},
+            DominoLoadError,
+            r"s.*ctx:a\.",
+        ),
+        (
+            {"workflow": {"s": {"callable": "ctx:a..b"}}},
+            DominoLoadError,
+            r"s.*ctx:a\.\.b",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {
+                        "callable": "builtins:len",
+                        "kwargs": {"x": "${callable:ctx:}"},
+                    }
+                }
+            },
+            DominoLoadError,
+            r"s.*ctx:",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {
+                        "callable": "builtins:len",
+                        "kwargs": {"x": "${callable:ctx:.a}"},
+                    }
+                }
+            },
+            DominoLoadError,
+            r"s.*ctx:\.a",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {
+                        "callable": "builtins:len",
+                        "kwargs": {"x": "${callable:ctx:a..b}"},
+                    }
+                }
+            },
+            DominoLoadError,
+            r"s.*ctx:a\.\.b",
+        ),
+        (
+            {"workflow": {"s": {"callable": ":${ctx.target}"}}},
+            DominoLoadError,
+            "s",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {
+                        "callable": "builtins:len",
+                        "kwargs": {"x": "${callable::${ctx.target}}"},
+                    }
+                }
+            },
+            DominoLoadError,
+            "s",
+        ),
+        (
+            {"workflow": {"s": {"callable": "${ctx.mod}:"}}},
+            DominoLoadError,
+            "s",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {
+                        "callable": "builtins:len",
+                        "kwargs": {"x": "${callable:${ctx.mod}:}"},
+                    }
+                }
+            },
+            DominoLoadError,
+            "s",
+        ),
+        (
+            {"workflow": {"s": {"callable": "mod:${ctx.a}..b"}}},
+            DominoLoadError,
+            "s",
+        ),
+        (
+            {
+                "workflow": {
+                    "s": {
+                        "callable": "builtins:len",
+                        "kwargs": {"x": "${callable:mod:${ctx.a}..b}"},
+                    }
+                }
+            },
+            DominoLoadError,
+            "s",
+        ),
+        (
+            {"workflow": {"s": {"callable": "mod:.${ctx.a}"}}},
+            DominoLoadError,
+            "s",
+        ),
+        (
+            {"workflow": {"s": {"callable": "mod:${ctx.a}."}}},
+            DominoLoadError,
+            "s",
+        ),
+        (
+            {"workflow": {"s": {"callable": "ctx:.${ctx.meth}"}}},
+            DominoLoadError,
+            "s",
+        ),
+        (
+            {"workflow": {"s": {"callable": "ctx:${ctx.obj}..m"}}},
+            DominoLoadError,
+            "s",
+        ),
+        (
+            {"workflow": {"s": {"callable": "${oc.select:${ctx.pick}}"}}},
+            DominoConfigError,
+            r"s.*callable",
+        ),
+    ],
+)
+def test_validate_rejects_invalid_configs_and_specs(bad_cfg, exc_type, pattern):
+    with pytest.raises(exc_type, match=pattern):
+        validate(bad_cfg)
+    assert not _domino_resolver_names()
+
+
+def test_run_logs_step_and_workflow_elapsed_timings(tmp_path, monkeypatch, caplog):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    ticks = iter([10.00, 10.00, 10.01, 10.01, 10.04, 10.05])
+    monkeypatch.setattr(runner_module.time, "perf_counter", lambda: next(ticks))
+
+    cfg = OmegaConf.create(
+        {
+            "ctx": {},
+            "workflow": {
+                "first": {
+                    "callable": f"{steps.name}:make_name",
+                    "return_key": "name",
+                },
+                "second": {
+                    "callable": f"{steps.name}:echo",
+                    "kwargs": {"value": "${ctx.name}"},
+                    "return_key": "out",
+                },
+            },
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger="domino.runner"):
+        run(cfg)
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Start running step first...",
+        "Finish step first (0.01s).",
+        "Start running step second...",
+        "Finish step second (0.03s).",
+        "Finished workflow (2 steps, 0.05s).",
+    ]
+
+
+def test_run_does_not_log_finished_workflow_when_step_raises(
+    tmp_path, monkeypatch, caplog
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = OmegaConf.create(
+        {
+            "ctx": {},
+            "workflow": {
+                "bad": {
+                    "callable": f"{steps.name}:fail",
+                }
+            },
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger="domino.runner"):
+        with pytest.raises(DominoExecutionError, match="bad"):
+            run(cfg)
+
+    assert not any(
+        "Finished workflow" in record.getMessage() for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize("auto_bind_ctx", [True, False])
+def test_run_type_error_includes_bound_kwargs_keys_and_auto_bind_flag(
+    tmp_path, monkeypatch, auto_bind_ctx
+):
+    steps = tmp_path / "sig_steps.py"
+    steps.write_text(
+        textwrap.dedent(
+            """
+            def target(a, b=1):
+                return a
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    cfg = {
+        "auto_bind_ctx": auto_bind_ctx,
+        "ctx": {"a": 1},
+        "workflow": {
+            "bad_sig": {
+                "callable": f"{steps.name}:target",
+                "kwargs": {"zeta": 2, "alpha": 3},
+            }
+        },
+    }
+
+    with pytest.raises(DominoExecutionError) as exc_info:
+        run(cfg)
+
+    msg = str(exc_info.value)
+    expected_keys = ["a", "alpha", "zeta"] if auto_bind_ctx else ["alpha", "zeta"]
+    assert "bad_sig" in msg
+    assert f"{steps.name}:target" in msg
+    assert f"bound kwargs keys {expected_keys}" in msg
+    assert f"auto_bind_ctx={auto_bind_ctx}" in msg
+    assert "unexpected keyword argument" in msg
+    assert isinstance(exc_info.value.__cause__, TypeError)
+
+
+def test_run_type_error_sorts_mixed_type_bound_kwargs_keys():
+    cfg = {
+        "ctx": {},
+        "workflow": {
+            "mixed_keys": {
+                "callable": "pprint:pformat",
+                "kwargs": {"object": "ok", 1: "invalid"},
+            }
+        },
+    }
+
+    with pytest.raises(DominoExecutionError) as exc_info:
+        run(cfg)
+
+    msg = str(exc_info.value)
+    assert "mixed_keys" in msg
+    assert "pprint:pformat" in msg
+    assert "bound kwargs keys [1, 'object']" in msg
+    assert isinstance(exc_info.value.__cause__, TypeError)

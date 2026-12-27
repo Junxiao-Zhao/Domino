@@ -6,7 +6,7 @@ from domino.exceptions import (
     DominoLoadError,
 )
 from domino.loader import resolve_callable
-from domino.runner import run
+from domino.runner import run, validate
 
 
 def test_package_exports_public_api():
@@ -17,10 +17,12 @@ def test_package_exports_public_api():
         "DominoLoadError",
         "resolve_callable",
         "run",
+        "validate",
     ]
 
     assert sorted(domino.__all__) == expected_all
     assert domino.run is run
+    assert domino.validate is validate
     assert domino.resolve_callable is resolve_callable
     assert domino.DominoError is DominoError
     assert domino.DominoConfigError is DominoConfigError
