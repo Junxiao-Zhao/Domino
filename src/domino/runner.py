@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any, NoReturn
 
 from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict, read_write
-from omegaconf.errors import OmegaConfBaseException
+from omegaconf.errors import OmegaConfBaseException, ValidationError
 
 from domino.context import (
     _store_validated_result,
@@ -171,6 +171,7 @@ def validate(cfg: DictConfig | Mapping[str, Any]) -> list[str]:
                 runtime_cfg,
                 step_name,
                 validate_only=True,
+                placeholder_marker=placeholder_marker,
                 scoped_load_errors=scoped_load_errors,
             )
             _validate_step_callable_spec(
@@ -895,11 +896,60 @@ def _build_runtime_config(
         )
 
 
+def _resolve_validate_oc_node(node: Any, placeholder_marker: str) -> Any:
+    if isinstance(node, DictConfig):
+        resolved_dict: dict[Any, Any] = {}
+        for key in node.keys():
+            child = node._get_node(key, validate_access=False)
+            try:
+                val = node[key]
+            except ValidationError as exc:
+                if (
+                    child is not None
+                    and child._is_interpolation()
+                    and placeholder_marker in str(exc)
+                ):
+                    resolved_dict[key] = _CtxPlaceholder(placeholder_marker)
+                    continue
+                raise
+            resolved_dict[key] = (
+                _resolve_validate_oc_node(val, placeholder_marker)
+                if isinstance(val, (DictConfig, ListConfig))
+                else val
+            )
+        return resolved_dict
+
+    if isinstance(node, ListConfig):
+        resolved_list: list[Any] = []
+        for index in range(len(node)):
+            child = node._get_node(index, validate_access=False)
+            try:
+                val = node[index]
+            except ValidationError as exc:
+                if (
+                    child is not None
+                    and child._is_interpolation()
+                    and placeholder_marker in str(exc)
+                ):
+                    resolved_list.append(_CtxPlaceholder(placeholder_marker))
+                    continue
+                raise
+            resolved_list.append(
+                _resolve_validate_oc_node(val, placeholder_marker)
+                if isinstance(val, (DictConfig, ListConfig))
+                else val
+            )
+        return resolved_list
+
+    return node
+
+
 def _resolve_step(
     runtime_cfg: Any,
     step_name: Any,
     *,
     validate_only: bool = False,
+    placeholder_marker: str | None = None,
     scoped_load_errors: Sequence[DominoLoadError],
 ) -> _StepSpec:
     try:
@@ -932,6 +982,31 @@ def _resolve_step(
                 resolve=True,
                 throw_on_missing=True,
             )
+        except ValidationError as exc:
+            if (
+                validate_only
+                and placeholder_marker is not None
+                and placeholder_marker in str(exc)
+            ):
+                try:
+                    resolved_obj = _resolve_validate_oc_node(
+                        raw_step,
+                        placeholder_marker,
+                    )
+                except OmegaConfBaseException as fallback_exc:
+                    _raise_omegaconf_error(
+                        fallback_exc,
+                        f"Workflow step '{step_name}' failed to resolve "
+                        f"configuration: {fallback_exc}",
+                        scoped_load_errors=scoped_load_errors,
+                    )
+            else:
+                _raise_omegaconf_error(
+                    exc,
+                    f"Workflow step '{step_name}' failed to resolve "
+                    f"configuration: {exc}",
+                    scoped_load_errors=scoped_load_errors,
+                )
         except OmegaConfBaseException as exc:
             _raise_omegaconf_error(
                 exc,
@@ -1118,6 +1193,16 @@ def _rewrite_oc_interpolations_inplace(
                     node[index] = rewritten
 
 
+def _contains_ctx_interpolation(value: Any) -> bool:
+    if isinstance(value, str):
+        return _CTX_INTERPOLATION_PATTERN.search(value) is not None
+    if isinstance(value, Mapping):
+        return any(_contains_ctx_interpolation(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_ctx_interpolation(item) for item in value)
+    return False
+
+
 def _rewrite_interpolations(
     value: Any,
     *,
@@ -1148,18 +1233,15 @@ def _rewrite_interpolations(
                     callable_resolver_name=callable_resolver_name,
                 )
             return value
-        if include_ctx and _contains_oc_interpolation(
-            value,
-            include_ctx=True,
-            include_callable=False,
-        ):
+        if include_ctx:
             raw = OmegaConf.to_container(value, resolve=False)
-            return _rewrite_interpolations(
-                raw,
-                ctx_resolver_name=ctx_resolver_name,
-                callable_resolver_name=callable_resolver_name,
-                preserve_non_dict_mappings=preserve_non_dict_mappings,
-            )
+            if _contains_ctx_interpolation(raw):
+                return _rewrite_interpolations(
+                    raw,
+                    ctx_resolver_name=ctx_resolver_name,
+                    callable_resolver_name=callable_resolver_name,
+                    preserve_non_dict_mappings=preserve_non_dict_mappings,
+                )
         if include_callable and _contains_oc_interpolation(
             value,
             include_ctx=False,

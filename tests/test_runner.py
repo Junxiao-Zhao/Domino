@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from omegaconf import OmegaConf
+from omegaconf import II, OmegaConf
 from omegaconf.basecontainer import BaseContainer
 
 from domino import runner as runner_module
@@ -2304,7 +2304,7 @@ def test_run_type_error_sorts_mixed_type_bound_kwargs_keys():
 def test_embedded_structured_kwargs_with_ctx_preserves_runtime_value_and_validates():
     @dataclass
     class Options:
-        object: int = "${ctx.value}"  # type: ignore[assignment]
+        object: int = II("ctx.value")
 
     str_cfg = {
         "ctx": {"value": "10"},
@@ -2339,6 +2339,96 @@ def test_embedded_structured_kwargs_with_ctx_preserves_runtime_value_and_validat
     assert run(str_cfg)["show"] == "'10'"
     assert run(float_cfg)["show"] == "10.5"
     assert run(int_cfg)["show"] == "10"
+
+
+def test_embedded_dictconfig_with_userdict_runtime_ctx_resolves_and_validates():
+    kwargs = OmegaConf.create(
+        {"object": UserDict({"ref": "${ctx.value}"})},
+        flags={"allow_objects": True},
+    )
+    cfg = {
+        "ctx": {"value": 10},
+        "workflow": {"show": {"callable": "pprint:pformat", "kwargs": kwargs}},
+    }
+
+    assert validate(cfg) == ["show"]
+    assert run(cfg)["show"] == "{'ref': 10}"
+
+    bad_kwargs = OmegaConf.create(
+        {"object": UserDict({"ref": "${ctx.value..part}"})},
+        flags={"allow_objects": True},
+    )
+    bad_cfg = {
+        "ctx": {"value": 10},
+        "workflow": {"show": {"callable": "pprint:pformat", "kwargs": bad_kwargs}},
+    }
+    with pytest.raises(DominoConfigError, match="show.*ctx.value..part"):
+        validate(bad_cfg)
+    with pytest.raises(DominoConfigError, match="show.*ctx.value..part"):
+        run(bad_cfg)
+
+
+def test_embedded_structured_kwargs_plain_alias_to_ctx_validates_and_keeps_static_checks(
+    tmp_path, monkeypatch
+):
+    steps = tmp_path / "typed_steps.py"
+    steps.write_text(
+        textwrap.dedent(
+            """
+            def collect(count, ratio, flag, items):
+                return {"count": count, "ratio": ratio, "flag": flag, "items": items}
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    @dataclass
+    class AliasedOptions:
+        count: int = II("count_ref")
+        ratio: float = II("ratio_ref")
+        flag: bool = II("flag_ref")
+        items: list[int] = field(default_factory=lambda: [1, II("count_ref")])
+
+    cfg = {
+        "count_ref": "${ctx.count}",
+        "ratio_ref": "${ctx.ratio}",
+        "flag_ref": "${ctx.flag}",
+        "ctx": {"count": 10, "ratio": 2.5, "flag": True},
+        "workflow": {
+            "collect": {
+                "callable": f"{steps.name}:collect",
+                "kwargs": OmegaConf.structured(AliasedOptions),
+            }
+        },
+    }
+
+    assert validate(cfg) == ["collect"]
+    assert run(cfg)["collect"] == {
+        "count": 10,
+        "ratio": 2.5,
+        "flag": True,
+        "items": [1, 10],
+    }
+
+    @dataclass
+    class MixedBadOptions:
+        count: int = II("count_ref")
+        bad: int = II("bad_static")
+
+    bad_cfg = {
+        "count_ref": "${ctx.count}",
+        "bad_static": "not_an_int",
+        "ctx": {"count": 10},
+        "workflow": {
+            "collect": {
+                "callable": f"{steps.name}:collect",
+                "kwargs": OmegaConf.structured(MixedBadOptions),
+            }
+        },
+    }
+    with pytest.raises(DominoConfigError, match="collect"):
+        validate(bad_cfg)
 
 
 @pytest.mark.parametrize("api", [run, validate])
