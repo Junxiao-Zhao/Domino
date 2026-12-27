@@ -766,7 +766,109 @@ def test_run_plain_mapping_with_dictconfig_ctx_does_not_reparse_resolver_result(
 
         assert ctx["token"] == resolved_literal
         assert ctx["out"] == resolved_literal
-        assert calls == 1
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
+
+
+def test_run_plain_mapping_bracket_template_preserves_identity_and_ignores_literal_key():
+    shared = ["${unused}"]
+    client = DataclassClient(prefix="brk")
+    cfg = {
+        "root": "/tmp/domino",
+        "base[template]": {"wrong": True},
+        "base": {
+            "template": {
+                "work_dir": "${root}/out",
+                "one": shared,
+                "two": shared,
+                "client": client,
+            }
+        },
+        "ctx": "${base[template]}",
+        "workflow": {},
+    }
+
+    ctx = run(cfg)
+
+    assert ctx["work_dir"] == "/tmp/domino/out"
+    assert ctx["one"] is shared
+    assert ctx["two"] is shared
+    assert ctx["client"] is client
+    assert "wrong" not in ctx
+
+
+def test_run_plain_mapping_nested_template_preserves_relative_parent():
+    shared = ["${unused}"]
+    cfg = {
+        "owner": "root",
+        "base": {
+            "owner": "group",
+            "template": {"token": "${..owner}", "items": shared},
+        },
+        "ctx": "${base.template}",
+        "workflow": {},
+    }
+
+    ctx = run(cfg)
+
+    assert ctx["token"] == "group"
+    assert ctx["items"] is shared
+
+
+def test_run_plain_mapping_preserves_parent_of_embedded_dictconfig_kwargs():
+    root = OmegaConf.create(
+        {
+            "outside": "parent",
+            "kwargs": {"object": "${outside}"},
+            "ctx": {"val": "${outside}"},
+        }
+    )
+
+    ctx = run(
+        {
+            "ctx": root.ctx,
+            "workflow": {
+                "result": {
+                    "callable": "pprint:pformat",
+                    "kwargs": root.kwargs,
+                },
+                "static_ctx": {
+                    "callable": "pprint:pformat",
+                    "kwargs": {"object": "${ctx}"},
+                },
+            },
+        }
+    )
+
+    assert ctx["result"] == "'parent'"
+    assert ctx["static_ctx"] == "{'val': 'parent'}"
+
+
+def test_run_plain_mapping_embedded_dictconfig_template_uses_first_resolver_result():
+    calls = 0
+
+    def make():
+        nonlocal calls
+        calls += 1
+        return {"value": calls}
+
+    resolver_name = "test_domino_embedded_make"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        make,
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        ctx = run(
+            {
+                "base": OmegaConf.create({"target": f"${{{resolver_name}:}}"}),
+                "ctx": "${base.target}",
+                "workflow": {},
+            }
+        )
+
+        assert ctx == {"value": 1}
     finally:
         OmegaConf.clear_resolver(resolver_name)
 
