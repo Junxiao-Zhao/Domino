@@ -64,6 +64,13 @@ stored by earlier steps. There is no bare `${ctx}` interpolation for the live
 runtime context (OmegaConf resolves bare `${ctx}` statically against the
 initial config node).
 
+When calling `domino.run(cfg)` from Python with a plain `dict`, initial `ctx`
+resolution is shallow: direct top-level string interpolations (such as
+`work_dir: "${root}/out"`) resolve against `cfg`, while nested Python containers
+and objects keep their original identity. Pass an OmegaConf `DictConfig` at the
+top level when recursive config interpolation or parent-linked OmegaConf subtrees
+are needed.
+
 Each workflow step mapping only accepts `callable`, `kwargs`, and `return_key`;
 unknown keys (for example, a typo like `kwarg`) raise `DominoConfigError`.
 A scalar `return_key` must be a non-empty string; a list `return_key` (such as

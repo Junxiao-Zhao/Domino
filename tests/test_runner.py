@@ -806,33 +806,48 @@ def test_run_plain_mapping_nested_template_preserves_relative_parent():
     assert ctx["items"] is shared
 
 
-def test_run_plain_mapping_preserves_parent_of_embedded_dictconfig_kwargs():
-    root = OmegaConf.create(
-        {
-            "outside": "parent",
-            "kwargs": {"object": "${outside}"},
-            "ctx": {"val": "${outside}"},
-        }
-    )
+def test_run_plain_mapping_embedded_dictconfig_supports_child_selection_and_schema_order():
+    calls = 0
 
-    ctx = run(
-        {
-            "ctx": root.ctx,
-            "workflow": {
-                "result": {
-                    "callable": "pprint:pformat",
-                    "kwargs": root.kwargs,
-                },
-                "static_ctx": {
-                    "callable": "pprint:pformat",
-                    "kwargs": {"object": "${ctx}"},
-                },
-            },
-        }
-    )
+    def oneshot():
+        nonlocal calls
+        calls += 1
+        return f"call-{calls}"
 
-    assert ctx["result"] == "'parent'"
-    assert ctx["static_ctx"] == "{'val': 'parent'}"
+    resolver_name = "test_domino_embedded_wf_oneshot"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        oneshot,
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        base = OmegaConf.create({"token": "value"})
+        workflow = OmegaConf.create(
+            {
+                "first": {
+                    "callable": "pprint:pformat",
+                    "kwargs": {"object": "${base.token}"},
+                },
+                "second": {
+                    "callable": "pprint:pformat",
+                    "kwargs": {"object": f"${{{resolver_name}:}}"},
+                },
+            }
+        )
+        ctx = run({"base": base, "workflow": workflow})
+
+        assert ctx["first"] == "'value'"
+        assert ctx["second"] == "'call-1'"
+        assert calls == 1
+
+        bad_step = OmegaConf.create(
+            {"callable": "pprint:pformat", "kwarg": "${missing}"}
+        )
+        with pytest.raises(DominoConfigError, match=r"unknown key\(s\): kwarg"):
+            run({"workflow": {"bad": bad_step}})
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
 
 
 def test_run_plain_mapping_embedded_dictconfig_template_uses_first_resolver_result():
@@ -891,32 +906,27 @@ def test_run_plain_mapping_list_indexed_template_preserves_identity_and_literals
     assert ctx["a"] == ["${unused}"]
 
 
-def test_run_plain_mapping_embedded_dictconfig_template_uses_original_root():
-    root = OmegaConf.create(
-        {
-            "outside": "parent",
-            "base": {"inner": {"token": "${outside}"}},
-        }
+def test_run_plain_mapping_resolver_returning_external_dictconfig_ignores_caller_key():
+    external = OmegaConf.create({"slot": {"token": "native"}})
+    resolver_name = "test_domino_make_external_slot"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        lambda: external.slot,
+        replace=True,
+        use_cache=False,
     )
+    try:
+        ctx = run(
+            {
+                "slot": {"token": "unrelated"},
+                "ctx": f"${{{resolver_name}:}}",
+                "workflow": {},
+            }
+        )
 
-    ctx_with_outer = run(
-        {
-            "outside": "different",
-            "base": root.base,
-            "ctx": "${base.inner}",
-            "workflow": {},
-        }
-    )
-    ctx_without_outer = run(
-        {
-            "base": root.base,
-            "ctx": "${base.inner}",
-            "workflow": {},
-        }
-    )
-
-    assert ctx_with_outer == {"token": "parent"}
-    assert ctx_without_outer == {"token": "parent"}
+        assert ctx == {"token": "native"}
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
 
 
 @pytest.mark.parametrize("resolved_literal", ["???", "${outside}"])
