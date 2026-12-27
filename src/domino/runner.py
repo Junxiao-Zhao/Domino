@@ -977,35 +977,16 @@ def _resolve_step(
 
     if isinstance(raw_step, DictConfig):
         try:
-            resolved_obj = OmegaConf.to_container(
-                raw_step,
-                resolve=True,
-                throw_on_missing=True,
-            )
-        except ValidationError as exc:
-            if (
-                validate_only
-                and placeholder_marker is not None
-                and placeholder_marker in str(exc)
-            ):
-                try:
-                    resolved_obj = _resolve_validate_oc_node(
-                        raw_step,
-                        placeholder_marker,
-                    )
-                except OmegaConfBaseException as fallback_exc:
-                    _raise_omegaconf_error(
-                        fallback_exc,
-                        f"Workflow step '{step_name}' failed to resolve "
-                        f"configuration: {fallback_exc}",
-                        scoped_load_errors=scoped_load_errors,
-                    )
+            if validate_only and placeholder_marker is not None:
+                resolved_obj = _resolve_validate_oc_node(
+                    raw_step,
+                    placeholder_marker,
+                )
             else:
-                _raise_omegaconf_error(
-                    exc,
-                    f"Workflow step '{step_name}' failed to resolve "
-                    f"configuration: {exc}",
-                    scoped_load_errors=scoped_load_errors,
+                resolved_obj = OmegaConf.to_container(
+                    raw_step,
+                    resolve=True,
+                    throw_on_missing=True,
                 )
         except OmegaConfBaseException as exc:
             _raise_omegaconf_error(

@@ -2430,6 +2430,42 @@ def test_embedded_structured_kwargs_plain_alias_to_ctx_validates_and_keeps_stati
     with pytest.raises(DominoConfigError, match="collect"):
         validate(bad_cfg)
 
+    calls = 0
+
+    def once():
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise RuntimeError("resolver invoked twice")
+        return "probe"
+
+    @dataclass
+    class OnceWithAliasOptions:
+        object: str = "${test_domino_validate_once:}"
+        depth: int = II("depth_ref")
+
+    once_cfg = {
+        "depth_ref": "${ctx.depth}",
+        "ctx": {"depth": 2},
+        "workflow": {
+            "show": {
+                "callable": "pprint:pformat",
+                "kwargs": OmegaConf.structured(OnceWithAliasOptions),
+            },
+        },
+    }
+    OmegaConf.register_new_resolver(
+        "test_domino_validate_once",
+        once,
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        assert validate(once_cfg) == ["show"]
+        assert calls == 1
+    finally:
+        OmegaConf.clear_resolver("test_domino_validate_once")
+
 
 @pytest.mark.parametrize("api", [run, validate])
 def test_unrelated_active_load_error_does_not_mask_config_error(api):
