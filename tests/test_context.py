@@ -1,3 +1,5 @@
+import inspect
+
 import pytest
 
 from domino.context import build_step_kwargs, store_result
@@ -58,6 +60,25 @@ def test_build_step_kwargs_allows_explicit_kwargs_to_override_ctx_parameter():
     }
 
 
+def test_build_step_kwargs_auto_bind_ctx_false_disables_all_implicit_binding(
+    monkeypatch,
+):
+    def fail_signature(_func):
+        raise AssertionError("inspect.signature must not be called")
+
+    monkeypatch.setattr(inspect, "signature", fail_signature)
+    ctx = {"a": "ctx-a", "b": "ctx-b", "d": "ctx-d"}
+
+    assert build_step_kwargs(sample, ctx, {"b": "kw-b"}, auto_bind_ctx=False) == {
+        "b": "kw-b"
+    }
+    assert build_step_kwargs(with_ctx, ctx, {}, auto_bind_ctx=False) == {}
+    explicit_ctx = {"override": True}
+    assert build_step_kwargs(
+        with_ctx, ctx, {"ctx": explicit_ctx}, auto_bind_ctx=False
+    ) == {"ctx": explicit_ctx}
+
+
 def test_store_result_skips_none():
     ctx = {}
 
@@ -82,6 +103,15 @@ def test_store_result_uses_string_return_key():
     assert ctx == {"answer": 123}
 
 
+def test_store_result_preserves_literal_non_empty_whitespace_keys():
+    ctx = {}
+
+    store_result(ctx, "step", 123, " ")
+    store_result(ctx, "step2", [1, 2], [" ", "  "])
+
+    assert ctx == {" ": 1, "  ": 2}
+
+
 def test_store_result_splits_sequence_across_return_key_list():
     ctx = {}
 
@@ -95,6 +125,42 @@ def test_store_result_rejects_list_key_for_non_sequence_result():
         store_result({}, "step", object(), ["a", "b"])
 
 
+@pytest.mark.parametrize("result", ["ab", b"ab", bytearray(b"ab")])
+def test_store_result_rejects_string_and_bytes_for_list_return_key(result):
+    with pytest.raises(DominoConfigError, match="must return a sequence"):
+        store_result({}, "step", result, ["a", "b"])
+
+
 def test_store_result_rejects_list_key_length_mismatch():
     with pytest.raises(DominoConfigError, match="length"):
         store_result({}, "step", ("only",), ["a", "b"])
+
+
+@pytest.mark.parametrize(
+    "bad_return_key",
+    [
+        "",
+        b"ab",
+        bytearray(b"ab"),
+        123,
+        {"a": 1},
+        ["a", ""],
+        ["a", 1],
+        ["a", None],
+        ["a", b"b"],
+    ],
+)
+def test_store_result_rejects_invalid_return_key(bad_return_key):
+    with pytest.raises(DominoConfigError, match="return_key"):
+        store_result({}, "step", ["x", "y"], bad_return_key)
+
+
+@pytest.mark.parametrize(
+    "bad_return_key",
+    ["", b"ab", bytearray(b"ab"), 123, ["a", ""], ["a", 1]],
+)
+def test_store_result_rejects_invalid_return_key_even_when_result_is_none(
+    bad_return_key,
+):
+    with pytest.raises(DominoConfigError, match="return_key"):
+        store_result({}, "step", None, bad_return_key)

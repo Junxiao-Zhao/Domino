@@ -1,71 +1,203 @@
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
-from omegaconf.errors import InterpolationResolutionError, OmegaConfBaseException
+from omegaconf.errors import OmegaConfBaseException
 
-from domino.context import build_step_kwargs, store_result
+from domino.context import (
+    _store_validated_result,
+    build_step_kwargs,
+    validate_return_key,
+)
 from domino.exceptions import DominoConfigError, DominoExecutionError
 from domino.loader import resolve_callable
 
-_CTX_INTERPOLATION_PATTERN = re.compile(r"(?<!\\)\$\{ctx\.([^}:]+)\}")
+logger = logging.getLogger(__name__)
+
+_CTX_INTERPOLATION_PATTERN = re.compile(r"(?<!\\)((?:\\\\)*)\$\{ctx\.([^}:]+)\}")
+_ALLOWED_STEP_KEYS: frozenset[str] = frozenset({"callable", "kwargs", "return_key"})
+
+
+@dataclass(frozen=True)
+class _StepSpec:
+    callable_spec: str
+    kwargs: dict[str, Any]
+    return_key: str | tuple[str, ...] | None
 
 
 def run(cfg: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
-    config = _to_container(cfg, resolve=False)
-    ctx = _initial_ctx(cfg)
+    config = _to_container(cfg)
+    ctx, auto_bind_ctx = _parse_initial_config(cfg, config)
 
     step_state: dict[str, Any] = {"step_name": None}
     runtime_cfg, resolver_name = _runtime_config(config, ctx, step_state)
     try:
         workflow = _workflow(runtime_cfg)
-        for step_name, raw_step in workflow.items():
-            print(f"Start running step {step_name}...")
-            if not isinstance(raw_step, Mapping):
-                raise DominoConfigError(
-                    f"Workflow step '{step_name}' must be a mapping."
-                )
-
+        for step_name in workflow:
+            logger.info("Start running step %s...", step_name)
             step_state["step_name"] = step_name
             step = _resolve_step(runtime_cfg, step_name)
 
-            callable_spec = step.get("callable")
-            if not isinstance(callable_spec, str) or not callable_spec:
-                raise DominoConfigError(
-                    f"Workflow step '{step_name}' must define callable."
-                )
-
-            kwargs = step.get("kwargs") or {}
-            if not isinstance(kwargs, Mapping):
-                raise DominoConfigError(
-                    f"Workflow step '{step_name}' kwargs must be a mapping."
-                )
-
-            func = resolve_callable(callable_spec, ctx)
-            call_kwargs = build_step_kwargs(func, ctx, kwargs)
+            func = resolve_callable(step.callable_spec, ctx)
+            call_kwargs = build_step_kwargs(
+                func,
+                ctx,
+                step.kwargs,
+                auto_bind_ctx=auto_bind_ctx,
+            )
 
             try:
                 result = func(**call_kwargs)
             except Exception as exc:
                 raise DominoExecutionError(
                     f"Workflow step '{step_name}' failed while executing "
-                    f"'{callable_spec}'."
+                    f"'{step.callable_spec}'."
                 ) from exc
 
-            store_result(ctx, str(step_name), result, step.get("return_key"))
-            print(f"Finish step {step_name}.")
+            _store_validated_result(ctx, str(step_name), result, step.return_key)
+            logger.info("Finish step %s.", step_name)
     finally:
         OmegaConf.clear_resolver(resolver_name)
 
     return ctx
 
 
+def _is_omegaconf_string(value: Any) -> bool:
+    return isinstance(value, str) and ("${" in value or value == "???")
+
+
+def _resolve_oc_node(node: Any) -> Any:
+    if OmegaConf.is_config(node):
+        return OmegaConf.to_container(node, resolve=True, throw_on_missing=True)
+    return node
+
+
+def _resolve_plain_oc_node(node: Any) -> Any:
+    if OmegaConf.is_config(node):
+        return OmegaConf.to_container(node, resolve=False)
+    return node
+
+
+def _parse_initial_config(
+    cfg: DictConfig | Mapping[str, Any],
+    config: Mapping[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    if isinstance(cfg, DictConfig):
+        ctx: dict[str, Any] = {}
+        if "ctx" in cfg.keys():
+            try:
+                raw_ctx = cfg["ctx"]
+                resolved_ctx = (
+                    _resolve_oc_node(raw_ctx) if raw_ctx is not None else None
+                )
+            except OmegaConfBaseException as exc:
+                raise DominoConfigError(f"Config ctx failed to resolve: {exc}") from exc
+            if resolved_ctx is not None:
+                if not isinstance(resolved_ctx, Mapping):
+                    raise DominoConfigError(
+                        "Config ctx must be a mapping when provided."
+                    )
+                ctx = dict(resolved_ctx)
+
+        auto_bind: Any = True
+        if "auto_bind_ctx" in cfg.keys():
+            try:
+                auto_bind = cfg["auto_bind_ctx"]
+            except OmegaConfBaseException as exc:
+                raise DominoConfigError(
+                    f"Config auto_bind_ctx failed to resolve: {exc}"
+                ) from exc
+
+        if not isinstance(auto_bind, bool):
+            raise DominoConfigError("Config auto_bind_ctx must be a boolean.")
+
+        return ctx, auto_bind
+
+    oc: Any = None
+
+    def _get_oc() -> Any:
+        nonlocal oc
+        if oc is None:
+            oc_input = dict(config)
+            raw_ctx_entry = oc_input.get("ctx")
+            if isinstance(raw_ctx_entry, Mapping) and not isinstance(
+                raw_ctx_entry, dict
+            ):
+                oc_input["ctx"] = dict(raw_ctx_entry)
+            oc = OmegaConf.create(oc_input, flags={"allow_objects": True})
+        return oc
+
+    ctx = {}
+    raw_ctx = config["ctx"] if "ctx" in config else None
+    if raw_ctx is None:
+        ctx = {}
+    elif _is_omegaconf_string(raw_ctx):
+        try:
+            node = _get_oc()["ctx"]
+        except OmegaConfBaseException as exc:
+            raise DominoConfigError(f"Config ctx failed to resolve: {exc}") from exc
+        if node is None:
+            ctx = {}
+        elif OmegaConf.is_config(node):
+            raw_mapping: Any = OmegaConf.to_container(node, resolve=False)
+            if not isinstance(raw_mapping, Mapping):
+                raise DominoConfigError("Config ctx must be a mapping when provided.")
+            for key, value in raw_mapping.items():
+                if _is_omegaconf_string(value):
+                    try:
+                        resolved_value = node[key]
+                    except OmegaConfBaseException as exc:
+                        raise DominoConfigError(
+                            f"Config ctx failed to resolve: {exc}"
+                        ) from exc
+                    ctx[key] = _resolve_plain_oc_node(resolved_value)
+                else:
+                    ctx[key] = value
+        elif isinstance(node, Mapping):
+            ctx = dict(node)
+        else:
+            raise DominoConfigError("Config ctx must be a mapping when provided.")
+    elif isinstance(raw_ctx, Mapping):
+        for key, value in raw_ctx.items():
+            if _is_omegaconf_string(value):
+                try:
+                    resolved_value = _get_oc()["ctx"][key]
+                except OmegaConfBaseException as exc:
+                    raise DominoConfigError(
+                        f"Config ctx failed to resolve: {exc}"
+                    ) from exc
+                ctx[key] = _resolve_plain_oc_node(resolved_value)
+            else:
+                ctx[key] = value
+    else:
+        raise DominoConfigError("Config ctx must be a mapping when provided.")
+
+    auto_bind = config["auto_bind_ctx"] if "auto_bind_ctx" in config else True
+    if _is_omegaconf_string(auto_bind):
+        try:
+            auto_bind = _get_oc()["auto_bind_ctx"]
+        except OmegaConfBaseException as exc:
+            raise DominoConfigError(
+                f"Config auto_bind_ctx failed to resolve: {exc}"
+            ) from exc
+
+    if not isinstance(auto_bind, bool):
+        raise DominoConfigError("Config auto_bind_ctx must be a boolean.")
+
+    return ctx, auto_bind
+
+
 def _workflow(runtime_cfg: Any) -> Mapping[Any, Any]:
+    if "workflow" not in runtime_cfg.keys():
+        raise DominoConfigError("Config must define workflow as a mapping.")
+
     try:
-        workflow = runtime_cfg.get("workflow")
+        workflow = runtime_cfg["workflow"]
     except OmegaConfBaseException as exc:
         raise DominoConfigError("Config must define workflow as a mapping.") from exc
 
@@ -73,22 +205,6 @@ def _workflow(runtime_cfg: Any) -> Mapping[Any, Any]:
         raise DominoConfigError("Config must define workflow as a mapping.")
 
     return workflow
-
-
-def _initial_ctx(cfg: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
-    if isinstance(cfg, DictConfig):
-        raw_ctx = cfg.get("ctx") or {}
-        if isinstance(raw_ctx, DictConfig):
-            container = OmegaConf.to_container(raw_ctx, resolve=True)
-        else:
-            container = raw_ctx
-    else:
-        container = cfg.get("ctx") or {}
-
-    if not isinstance(container, Mapping):
-        raise DominoConfigError("Config ctx must be a mapping when provided.")
-
-    return dict(container)
 
 
 def _runtime_config(
@@ -118,32 +234,72 @@ def _runtime_config(
     return runtime_cfg, resolver_name
 
 
-def _resolve_step(runtime_cfg: Any, step_name: Any) -> dict[str, Any]:
+def _resolve_step(runtime_cfg: Any, step_name: Any) -> _StepSpec:
     try:
-        resolved_step = OmegaConf.to_container(
-            runtime_cfg["workflow"][step_name],
-            resolve=True,
-        )
-    except InterpolationResolutionError as exc:
-        raise DominoConfigError(str(exc)) from exc
+        raw_step = runtime_cfg["workflow"][step_name]
+    except OmegaConfBaseException as exc:
+        raise DominoConfigError(
+            f"Workflow step '{step_name}' failed to resolve configuration: {exc}"
+        ) from exc
 
-    if not isinstance(resolved_step, dict):
+    if not isinstance(raw_step, Mapping):
         raise DominoConfigError(f"Workflow step '{step_name}' must be a mapping.")
 
-    resolved_kwargs = resolved_step.get("kwargs") or {}
-    if not isinstance(resolved_kwargs, Mapping):
+    unknown_keys = sorted(
+        str(key) for key in raw_step.keys() if key not in _ALLOWED_STEP_KEYS
+    )
+    if unknown_keys:
+        allowed = ", ".join(sorted(_ALLOWED_STEP_KEYS))
+        invalid = ", ".join(unknown_keys)
+        raise DominoConfigError(
+            f"Workflow step '{step_name}' has unknown key(s): {invalid}. "
+            f"Allowed keys: {allowed}."
+        )
+
+    if isinstance(raw_step, DictConfig):
+        try:
+            resolved_obj = OmegaConf.to_container(
+                raw_step,
+                resolve=True,
+                throw_on_missing=True,
+            )
+        except OmegaConfBaseException as exc:
+            raise DominoConfigError(
+                f"Workflow step '{step_name}' failed to resolve configuration: {exc}"
+            ) from exc
+        if not isinstance(resolved_obj, Mapping):
+            raise DominoConfigError(f"Workflow step '{step_name}' must be a mapping.")
+        resolved: Mapping[Any, Any] = resolved_obj
+    else:
+        resolved = dict(raw_step)
+
+    callable_spec = resolved.get("callable")
+    if not isinstance(callable_spec, str) or not callable_spec:
+        raise DominoConfigError(f"Workflow step '{step_name}' must define callable.")
+
+    raw_kwargs = resolved.get("kwargs")
+    if raw_kwargs is None:
+        resolved_kwargs: dict[str, Any] = {}
+    elif isinstance(raw_kwargs, Mapping):
+        resolved_kwargs = dict(raw_kwargs)
+    else:
         raise DominoConfigError(
             f"Workflow step '{step_name}' kwargs must be a mapping."
         )
 
-    resolved_step["kwargs"] = dict(resolved_kwargs)
-    return resolved_step
+    return_key = validate_return_key(str(step_name), resolved.get("return_key"))
+
+    return _StepSpec(
+        callable_spec=callable_spec,
+        kwargs=resolved_kwargs,
+        return_key=return_key,
+    )
 
 
 def _rewrite_ctx_interpolations(value: Any, resolver_name: str) -> Any:
     if isinstance(value, str):
         return _CTX_INTERPOLATION_PATTERN.sub(
-            lambda match: f"${{{resolver_name}:{match.group(1)}}}",
+            lambda match: f"{match.group(1)}${{{resolver_name}:{match.group(2)}}}",
             value,
         )
 
@@ -215,15 +371,14 @@ def _select_ctx_value(
     return value
 
 
-def _to_container(
-    cfg: DictConfig | Mapping[str, Any],
-    *,
-    resolve: bool,
-) -> dict[str, Any]:
+def _to_container(cfg: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
+    container: Any
     if isinstance(cfg, DictConfig):
-        container = OmegaConf.to_container(cfg, resolve=resolve)
-    else:
+        container = OmegaConf.to_container(cfg, resolve=False)
+    elif isinstance(cfg, Mapping):
         container = dict(cfg)
+    else:
+        raise DominoConfigError("Config must be a mapping.")
 
     if not isinstance(container, dict):
         raise DominoConfigError("Config must be a mapping.")

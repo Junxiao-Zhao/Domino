@@ -217,12 +217,20 @@ workflow:
 
 Workflow steps execute in YAML declaration order.
 
-Each step supports:
+Each step supports strictly these keys (unknown keys such as a typo like `kwarg`
+raise `DominoConfigError`):
 
 - `callable`: required `module:target` or `ctx:object.method` string; normal
   `target` values may be dotted attribute paths.
-- `kwargs`: optional explicit keyword arguments.
-- `return_key`: optional key, list of keys, or null.
+- `kwargs`: optional explicit keyword arguments mapping.
+- `return_key`: optional non-empty string, list of non-empty strings, or null.
+
+Top-level `auto_bind_ctx` defaults to `true` (must be a boolean; non-boolean
+values raise `DominoConfigError`). Setting `auto_bind_ctx: false` makes data
+flow explicit in YAML by disabling all implicit signature parameter binding from
+`ctx` — including the `ctx` parameter itself. Use `${ctx.some_key}` runtime
+interpolations in step `kwargs` to wire values from `ctx` (there is no bare
+`${ctx}` interpolation syntax).
 
 For `module:target`, the `module` part can be an importable Python module or a
 `.py` file path. Relative file paths are resolved from the current working
@@ -266,7 +274,12 @@ resolves it at the start of that step against the current runtime `ctx`. This is
 runtime resolution, so a step can reference values stored into `ctx` by earlier
 steps.
 
-Argument resolution:
+When `auto_bind_ctx: false`, Domino skips implicit signature binding entirely
+(including the `ctx` parameter) and passes only explicit step `kwargs`. Prefer
+explicit `${ctx.some_key}` wiring in step `kwargs` when you want data flow to
+be fully visible in YAML. There is no bare `${ctx}` interpolation syntax.
+
+Argument resolution (when `auto_bind_ctx` is `true`, the default):
 
 1. Start with all explicit step `kwargs`.
 2. If a declared parameter is missing and named `ctx`, pass the whole context.
@@ -280,9 +293,11 @@ Use Python default parameters for optional inputs.
 Domino writes non-`None` return values back into `ctx`.
 
 - `return_key: null`: store the result under the workflow step name.
-- `return_key: some_key`: store the result under `ctx["some_key"]`.
-- `return_key: [a, b]`: require the result to be a sequence of the same length,
-  then store each item under the matching key.
+- `return_key: some_key`: must be a non-empty string; store the result under
+  `ctx["some_key"]`.
+- `return_key: [a, b]`: each key must be a non-empty string, and the result must
+  be a sequence of the same length (rejecting `str`, `bytes`, and `bytearray`);
+  each item is stored under the matching key.
 - Return `None` to store nothing.
 
 Example:

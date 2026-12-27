@@ -1,4 +1,8 @@
+import logging
 import textwrap
+from collections import UserDict
+from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from omegaconf import OmegaConf
@@ -37,11 +41,21 @@ def write_steps(tmp_path):
             def make_literal(**kwargs):
                 return "${literal}"
 
+            def make_mandatory_literal(**kwargs):
+                return "???"
+
             def make_pair(**kwargs):
                 return ("left", "right")
 
             def echo(value, **kwargs):
                 return value
+
+            def accept_optional(work_dir="default", ctx="no-ctx", **kwargs):
+                return {"work_dir": work_dir, "ctx": ctx, "kwargs": kwargs}
+
+            def append_shared(items, value, **kwargs):
+                items.append(value)
+                return items
 
             def fail():
                 raise RuntimeError("boom")
@@ -53,7 +67,7 @@ def write_steps(tmp_path):
 
 
 def test_run_executes_workflow_in_order_and_returns_final_ctx(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, caplog
 ):
     steps = write_steps(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -81,7 +95,8 @@ def test_run_executes_workflow_in_order_and_returns_final_ctx(
         }
     )
 
-    ctx = run(cfg)
+    with caplog.at_level(logging.INFO, logger="domino.runner"):
+        ctx = run(cfg)
 
     assert ctx["work_dir"] == "/tmp/work"
     assert ctx["func1"] == "/tmp/work/base"
@@ -92,7 +107,8 @@ def test_run_executes_workflow_in_order_and_returns_final_ctx(
         "size": 999,
         "missing": None,
     }
-    assert capsys.readouterr().out.splitlines() == [
+    assert capsys.readouterr().out == ""
+    assert [record.getMessage() for record in caplog.records] == [
         "Start running step func1...",
         "Finish step func1.",
         "Start running step func2...",
@@ -105,6 +121,11 @@ def test_run_executes_workflow_in_order_and_returns_final_ctx(
 def test_run_requires_workflow_mapping():
     with pytest.raises(DominoConfigError, match="workflow"):
         run(OmegaConf.create({"ctx": {}}))
+
+
+def test_run_rejects_non_mapping_config():
+    with pytest.raises(DominoConfigError, match="mapping"):
+        run(["not", "a", "mapping"])  # type: ignore[arg-type]
 
 
 def test_run_resolves_workflow_mapping_interpolation(tmp_path, monkeypatch):
@@ -314,6 +335,34 @@ def test_run_keeps_runtime_ctx_string_values_opaque(tmp_path, monkeypatch):
     assert ctx["echoed"] == "${literal}"
 
 
+def test_run_keeps_runtime_ctx_mandatory_placeholder_string_intact(
+    tmp_path, monkeypatch
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = OmegaConf.create(
+        {
+            "ctx": {},
+            "workflow": {
+                "make_q": {
+                    "callable": f"{steps.name}:make_mandatory_literal",
+                    "return_key": "token",
+                },
+                "echo": {
+                    "callable": f"{steps.name}:echo",
+                    "kwargs": {"value": "${ctx.token}"},
+                    "return_key": "echoed",
+                },
+            },
+        }
+    )
+
+    ctx = run(cfg)
+
+    assert ctx["token"] == "???"
+    assert ctx["echoed"] == "???"
+
+
 def test_run_keeps_runtime_ctx_tuple_values_opaque(tmp_path, monkeypatch):
     steps = write_steps(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -342,16 +391,27 @@ def test_run_keeps_runtime_ctx_tuple_values_opaque(tmp_path, monkeypatch):
     assert isinstance(ctx["echoed"], tuple)
 
 
-def test_run_preserves_escaped_ctx_interpolation_literals(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (r"\${ctx.name}", "${ctx.name}"),
+        (r"\\${ctx.name}", r"\Ada"),
+        (r"\\\${ctx.name}", r"\${ctx.name}"),
+        (r"\\\\${ctx.name}", r"\\Ada"),
+    ],
+)
+def test_run_handles_backslash_escaped_ctx_interpolations(
+    tmp_path, monkeypatch, raw_value, expected
+):
     steps = write_steps(tmp_path)
     monkeypatch.chdir(tmp_path)
     cfg = OmegaConf.create(
         {
-            "ctx": {},
+            "ctx": {"name": "Ada"},
             "workflow": {
                 "echo": {
                     "callable": f"{steps.name}:echo",
-                    "kwargs": {"value": r"\${ctx.name}"},
+                    "kwargs": {"value": raw_value},
                     "return_key": "echoed",
                 },
             },
@@ -360,7 +420,7 @@ def test_run_preserves_escaped_ctx_interpolation_literals(tmp_path, monkeypatch)
 
     ctx = run(cfg)
 
-    assert ctx["echoed"] == "${ctx.name}"
+    assert ctx["echoed"] == expected
 
 
 def test_run_preserves_escaped_indirect_ctx_interpolation_literals(
@@ -431,7 +491,7 @@ def test_run_reports_missing_runtime_ctx_reference_as_domino_config_error(
         }
     )
 
-    with pytest.raises(DominoConfigError, match="ctx.missing"):
+    with pytest.raises(DominoConfigError, match="echo.*ctx.missing"):
         run(cfg)
 
 
@@ -455,3 +515,505 @@ def test_run_wraps_step_execution_errors(tmp_path, monkeypatch):
         run(cfg)
 
     assert isinstance(exc_info.value.__cause__, RuntimeError)
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+def test_run_initial_ctx_direct_static_and_path_interpolations_parity(
+    tmp_path, monkeypatch, use_dict_config
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    raw_cfg = {
+        "work_dir": "/tmp/domino",
+        "root": Path("/tmp/domino"),
+        "ctx": {
+            "work_dir": "${work_dir}",
+            "output_dir": "${root}/output",
+        },
+        "workflow": {
+            "base": {
+                "callable": f"{steps.name}:make_base",
+                "return_key": "base",
+            },
+        },
+    }
+    cfg = (
+        OmegaConf.create(raw_cfg, flags={"allow_objects": True})
+        if use_dict_config
+        else raw_cfg
+    )
+
+    ctx = run(cfg)
+
+    assert ctx["work_dir"] == "/tmp/domino"
+    assert ctx["output_dir"] == "/tmp/domino/output"
+    assert ctx["base"] == "/tmp/domino/base"
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+def test_run_initial_ctx_none_or_omitted_defaults_to_empty(
+    tmp_path, monkeypatch, use_dict_config
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    for extra in ({}, {"ctx": None}):
+        raw_cfg = {
+            **extra,
+            "workflow": {
+                "make_name": {
+                    "callable": f"{steps.name}:make_name",
+                    "return_key": "name",
+                }
+            },
+        }
+        cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+        ctx = run(cfg)
+        assert ctx == {"name": "Ada"}
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+@pytest.mark.parametrize(
+    "bad_ctx",
+    [[], "", 0, False, "???", {"a": "???"}, {"a": "${missing}"}],
+)
+def test_run_initial_ctx_rejects_invalid_and_missing_values(
+    tmp_path, monkeypatch, use_dict_config, bad_ctx
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    raw_cfg = {
+        "ctx": bad_ctx,
+        "workflow": {
+            "make_name": {"callable": f"{steps.name}:make_name"},
+        },
+    }
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+
+    with pytest.raises(DominoConfigError, match="ctx"):
+        run(cfg)
+
+
+def test_run_plain_mapping_initial_ctx_preserves_caller_containers_and_identity(
+    tmp_path, monkeypatch
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    @dataclass
+    class DataclassClient:
+        prefix: str
+
+        def fetch(self, value, **kwargs):
+            return f"{self.prefix}:{value}"
+
+    client = DataclassClient(prefix="dc")
+    pair = ("left", "right")
+    shared = ["${root}/output", "${missing}"]
+    nested_ud = UserDict({"k": "${missing}"})
+    opaque = object()
+
+    cfg = {
+        "root": "/tmp/domino",
+        "ctx": {
+            "work_dir": "${root}/work",
+            "client": client,
+            "pair": pair,
+            "items": shared,
+            "items_alias": shared,
+            "items_ref": "${ctx.items}",
+            "nested_ud": nested_ud,
+            "opaque": opaque,
+        },
+        "workflow": {
+            "mutate": {
+                "callable": f"{steps.name}:append_shared",
+                "kwargs": {"value": "added"},
+                "return_key": "mutated",
+            },
+            "call_client": {
+                "callable": "ctx:client.fetch",
+                "kwargs": {"value": "${ctx.work_dir}"},
+                "return_key": "fetched",
+            },
+        },
+    }
+
+    ctx = run(cfg)
+
+    assert ctx["work_dir"] == "/tmp/domino/work"
+    assert ctx["client"] is client
+    assert ctx["pair"] is pair
+    assert ctx["nested_ud"] is nested_ud
+    assert ctx["nested_ud"]["k"] == "${missing}"
+    assert ctx["opaque"] is opaque
+    assert ctx["items"] is shared
+    assert ctx["items_alias"] is shared
+    assert ctx["mutated"] is shared
+    assert shared == ["${root}/output", "${missing}", "added"]
+    assert ctx["items_ref"] == ["${root}/output", "${missing}"]
+    assert ctx["fetched"] == "dc:/tmp/domino/work"
+
+
+def test_run_plain_mapping_whole_ctx_template_is_shallow(tmp_path, monkeypatch):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = {
+        "root": "/tmp/domino",
+        "base_ctx": {
+            "work_dir": "${root}/out",
+            "items": ["${missing}", "${root}/nested"],
+            "nested": {"x": "${missing}"},
+            "items_copy": "${base_ctx.items}",
+        },
+        "ctx": "${base_ctx}",
+        "workflow": {
+            "base": {
+                "callable": f"{steps.name}:make_base",
+                "return_key": "base",
+            }
+        },
+    }
+
+    ctx = run(cfg)
+
+    assert ctx["work_dir"] == "/tmp/domino/out"
+    assert ctx["items"] == ["${missing}", "${root}/nested"]
+    assert ctx["nested"] == {"x": "${missing}"}
+    assert ctx["items_copy"] == ["${missing}", "${root}/nested"]
+    assert ctx["base"] == "/tmp/domino/out/base"
+
+
+def test_run_dict_config_whole_ctx_template_resolves_recursively(tmp_path, monkeypatch):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = OmegaConf.create(
+        {
+            "root": "/tmp/domino",
+            "base_ctx": {
+                "work_dir": "${root}/out",
+                "nested": {"x": "${root}/nested"},
+            },
+            "ctx": "${base_ctx}",
+            "workflow": {
+                "base": {
+                    "callable": f"{steps.name}:make_base",
+                    "return_key": "base",
+                }
+            },
+        }
+    )
+
+    ctx = run(cfg)
+
+    assert ctx["work_dir"] == "/tmp/domino/out"
+    assert ctx["nested"] == {"x": "/tmp/domino/nested"}
+    assert ctx["base"] == "/tmp/domino/out/base"
+
+
+def test_run_plain_mapping_non_dict_top_level_ctx_resolves_direct_interpolation(
+    tmp_path, monkeypatch
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = {
+        "root": "/tmp/domino",
+        "ctx": UserDict({"work_dir": "${root}/out"}),
+        "workflow": {
+            "base": {
+                "callable": f"{steps.name}:make_base",
+                "return_key": "base",
+            }
+        },
+    }
+
+    ctx = run(cfg)
+
+    assert ctx["work_dir"] == "/tmp/domino/out"
+    assert ctx["base"] == "/tmp/domino/out/base"
+
+
+def test_run_dict_config_recursive_interpolation_and_child_parent_links(
+    tmp_path, monkeypatch
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    calls = 0
+
+    def uncached_flag():
+        nonlocal calls
+        calls += 1
+        return False
+
+    resolver_name = "test_domino_child_flag"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        uncached_flag,
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        root = OmegaConf.create(
+            {
+                "work_dir": "/tmp/parent",
+                "flag": f"${{{resolver_name}:}}",
+                "job": {
+                    "auto_bind_ctx": "${flag}",
+                    "ctx": {
+                        "work_dir": "${work_dir}",
+                        "nested": {"path": "${work_dir}/nested"},
+                    },
+                    "workflow": {
+                        "check": {
+                            "callable": f"{steps.name}:accept_optional",
+                            "kwargs": {"explicit": "${ctx.nested.path}"},
+                            "return_key": "out",
+                        }
+                    },
+                },
+            }
+        )
+
+        ctx = run(root.job)
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
+
+    assert calls == 1
+    assert ctx["work_dir"] == "/tmp/parent"
+    assert ctx["nested"] == {"path": "/tmp/parent/nested"}
+    assert ctx["out"] == {
+        "work_dir": "default",
+        "ctx": "no-ctx",
+        "kwargs": {"explicit": "/tmp/parent/nested"},
+    }
+
+
+def test_run_auto_bind_ctx_false_disables_implicit_keeps_explicit_and_ctx_callables(
+    tmp_path, monkeypatch
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = {
+        "auto_bind_ctx": False,
+        "ctx": {"work_dir": "/tmp/domino"},
+        "workflow": {
+            "client": {
+                "callable": f"{steps.name}:make_client",
+                "return_key": "client",
+            },
+            "check": {
+                "callable": f"{steps.name}:accept_optional",
+                "kwargs": {"passed": "${ctx.work_dir}"},
+                "return_key": "checked",
+            },
+            "fetch": {
+                "callable": "ctx:client.fetch",
+                "kwargs": {"value": "${ctx.work_dir}"},
+                "return_key": "fetched",
+            },
+        },
+    }
+
+    ctx = run(cfg)
+
+    assert ctx["checked"] == {
+        "work_dir": "default",
+        "ctx": "no-ctx",
+        "kwargs": {"passed": "/tmp/domino"},
+    }
+    assert ctx["fetched"] == "client:/tmp/domino"
+
+
+def test_run_plain_mapping_interpolated_auto_bind_ctx_reuses_lazy_oc_once(
+    tmp_path, monkeypatch
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    calls = 0
+
+    def uncached_flag():
+        nonlocal calls
+        calls += 1
+        return False
+
+    resolver_name = "test_domino_plain_flag"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        uncached_flag,
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        cfg = {
+            "root": "/tmp/domino",
+            "flag": f"${{{resolver_name}:}}",
+            "auto_bind_ctx": "${flag}",
+            "ctx": {"work_dir": "${root}/out"},
+            "workflow": {
+                "check": {
+                    "callable": f"{steps.name}:accept_optional",
+                    "return_key": "checked",
+                }
+            },
+        }
+        ctx = run(cfg)
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
+
+    assert calls == 1
+    assert ctx["work_dir"] == "/tmp/domino/out"
+    assert ctx["checked"] == {"work_dir": "default", "ctx": "no-ctx", "kwargs": {}}
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+@pytest.mark.parametrize("bad_toggle", ["false", 1, 0, None, [], "???"])
+def test_run_rejects_non_boolean_or_missing_auto_bind_ctx(
+    tmp_path, monkeypatch, use_dict_config, bad_toggle
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    raw_cfg = {
+        "auto_bind_ctx": bad_toggle,
+        "ctx": {},
+        "workflow": {
+            "make_name": {"callable": f"{steps.name}:make_name"},
+        },
+    }
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+
+    with pytest.raises(DominoConfigError, match="auto_bind_ctx"):
+        run(cfg)
+
+
+def test_run_rejects_unknown_step_keys_direct_template_and_broken_interpolation(
+    tmp_path, monkeypatch
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    direct_cfg = {
+        "ctx": {},
+        "workflow": {
+            "step_direct": {
+                "callable": f"{steps.name}:make_name",
+                "zeta": 1,
+                "kwarg": "${missing}",
+            }
+        },
+    }
+    with pytest.raises(
+        DominoConfigError,
+        match=r"step_direct.*kwarg, zeta.*callable, kwargs, return_key",
+    ):
+        run(direct_cfg)
+
+    tpl_cfg = OmegaConf.create(
+        {
+            "ctx": {},
+            "bad_tpl": {
+                "callable": f"{steps.name}:make_name",
+                "kwarg": "${missing}",
+            },
+            "workflow": {
+                "step_tpl": "${bad_tpl}",
+            },
+        }
+    )
+    with pytest.raises(
+        DominoConfigError,
+        match=r"step_tpl.*kwarg.*callable, kwargs, return_key",
+    ):
+        run(tpl_cfg)
+
+
+@pytest.mark.parametrize(
+    "step_cfg",
+    [
+        {"callable": "???"},
+        {"callable": "steps.py:echo", "kwargs": {"value": "???"}},
+        {"callable": "steps.py:echo", "return_key": "???"},
+    ],
+)
+def test_run_rejects_mandatory_placeholder_in_step_fields(
+    tmp_path, monkeypatch, step_cfg
+):
+    write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = OmegaConf.create({"ctx": {}, "workflow": {"bad_step": step_cfg}})
+
+    with pytest.raises(DominoConfigError, match="bad_step"):
+        run(cfg)
+
+
+@pytest.mark.parametrize("bad_kwargs", [[], "", 0, False])
+def test_run_rejects_falsy_non_mapping_step_kwargs(tmp_path, monkeypatch, bad_kwargs):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = {
+        "ctx": {},
+        "workflow": {
+            "bad_kwargs_step": {
+                "callable": f"{steps.name}:make_name",
+                "kwargs": bad_kwargs,
+            }
+        },
+    }
+
+    with pytest.raises(DominoConfigError, match="bad_kwargs_step.*kwargs"):
+        run(cfg)
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        {"broken_step": "${missing_tpl}"},
+        {
+            "broken_step": {
+                "callable": "steps.py:echo",
+                "kwargs": {"value": "${missing_var}"},
+            }
+        },
+    ],
+)
+def test_run_wraps_missing_step_interpolations_with_step_name(
+    tmp_path, monkeypatch, workflow
+):
+    write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = OmegaConf.create({"ctx": {}, "workflow": workflow})
+
+    with pytest.raises(DominoConfigError, match="broken_step"):
+        run(cfg)
+
+
+def test_run_validates_malformed_return_key_before_executing_callable(
+    tmp_path, monkeypatch
+):
+    marker = tmp_path / "called.txt"
+    steps = tmp_path / "side_effect_steps.py"
+    steps.write_text(
+        textwrap.dedent(
+            f"""
+            from pathlib import Path
+
+            def side_effect(**kwargs):
+                Path({str(marker)!r}).write_text("called", encoding="utf-8")
+                return "ok"
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    cfg = {
+        "ctx": {},
+        "workflow": {
+            "bad_return_key_step": {
+                "callable": f"{steps.name}:side_effect",
+                "return_key": ["ok", ""],
+            }
+        },
+    }
+
+    with pytest.raises(DominoConfigError, match="bad_return_key_step"):
+        run(cfg)
+
+    assert not marker.exists()
