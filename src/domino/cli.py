@@ -9,7 +9,7 @@ from pathlib import Path
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
-from domino.runner import run
+from domino.runner import run, validate
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         cfg = compose(config_name=args.config_name, overrides=list(overrides))
 
     logger.info("Loaded config:\n%s", OmegaConf.to_yaml(cfg, resolve=False).rstrip())
+    if args.dry_run:
+        steps = validate(cfg)
+        if steps:
+            logger.info(
+                "Dry-run validation passed (%d steps): %s",
+                len(steps),
+                ", ".join(steps),
+            )
+        else:
+            logger.info("Dry-run validation passed (0 steps).")
+        return
     run(cfg)
 
 
@@ -52,5 +63,10 @@ def _parse_args(
     )
     parser.add_argument(
         "--config-name", required=True, help="Config name without .yaml."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate config and callables without executing workflow steps.",
     )
     return parser.parse_known_args(argv)
