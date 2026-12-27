@@ -5,10 +5,10 @@ import logging
 import re
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, NoReturn, TypeVar
+from typing import Any, NoReturn
 
 from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict, read_write
 from omegaconf.errors import OmegaConfBaseException
@@ -20,7 +20,6 @@ from domino.context import (
 )
 from domino.exceptions import (
     DominoConfigError,
-    DominoError,
     DominoExecutionError,
     DominoLoadError,
 )
@@ -31,8 +30,6 @@ logger = logging.getLogger(__name__)
 _CTX_INTERPOLATION_PATTERN = re.compile(r"(?<!\\)((?:\\\\)*)\$\{ctx\.([^}:]*)\}")
 _CALLABLE_INTERPOLATION_PATTERN = re.compile(r"(?<!\\)((?:\\\\)*)\$\{callable:")
 _ALLOWED_STEP_KEYS: frozenset[str] = frozenset({"callable", "kwargs", "return_key"})
-
-_DominoErrorT = TypeVar("_DominoErrorT", bound=DominoError)
 
 
 class _CtxPlaceholder(str):
@@ -59,27 +56,34 @@ def run(cfg: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
         ctx=ctx,
         step_state=step_state,
         validate_only=False,
-    ) as (ctx_resolver_name, callable_resolver_name, _):
+    ) as (ctx_resolver_name, callable_resolver_name, _, scoped_load_errors):
         initial_ctx, auto_bind_ctx = _parse_initial_config(
             cfg,
             config,
             callable_resolver_name=callable_resolver_name,
             isolate_dictconfig_cache=False,
+            scoped_load_errors=scoped_load_errors,
         )
         ctx.update(initial_ctx)
         runtime_cfg = _build_runtime_config(
             config,
             ctx_resolver_name=ctx_resolver_name,
             callable_resolver_name=callable_resolver_name,
+            scoped_load_errors=scoped_load_errors,
         )
-        workflow = _workflow(runtime_cfg)
+        workflow = _workflow(runtime_cfg, scoped_load_errors=scoped_load_errors)
         workflow_start = time.perf_counter()
 
         for step_name in workflow:
             logger.info("Start running step %s...", step_name)
             step_start = time.perf_counter()
             step_state["step_name"] = step_name
-            step = _resolve_step(runtime_cfg, step_name, validate_only=False)
+            step = _resolve_step(
+                runtime_cfg,
+                step_name,
+                validate_only=False,
+                scoped_load_errors=scoped_load_errors,
+            )
 
             try:
                 func = resolve_callable(step.callable_spec, ctx)
@@ -139,24 +143,36 @@ def validate(cfg: DictConfig | Mapping[str, Any]) -> list[str]:
         ctx=ctx,
         step_state=step_state,
         validate_only=True,
-    ) as (ctx_resolver_name, callable_resolver_name, placeholder_marker):
+    ) as (
+        ctx_resolver_name,
+        callable_resolver_name,
+        placeholder_marker,
+        scoped_load_errors,
+    ):
         _parse_initial_config(
             cfg,
             config,
             callable_resolver_name=callable_resolver_name,
             isolate_dictconfig_cache=True,
+            scoped_load_errors=scoped_load_errors,
         )
         runtime_cfg = _build_runtime_config(
             config,
             ctx_resolver_name=ctx_resolver_name,
             callable_resolver_name=callable_resolver_name,
+            scoped_load_errors=scoped_load_errors,
         )
-        workflow = _workflow(runtime_cfg)
+        workflow = _workflow(runtime_cfg, scoped_load_errors=scoped_load_errors)
         validated_steps: list[str] = []
 
         for step_name in workflow:
             step_state["step_name"] = step_name
-            step = _resolve_step(runtime_cfg, step_name, validate_only=True)
+            step = _resolve_step(
+                runtime_cfg,
+                step_name,
+                validate_only=True,
+                scoped_load_errors=scoped_load_errors,
+            )
             _validate_step_callable_spec(
                 step.callable_spec,
                 placeholder_marker=placeholder_marker,
@@ -167,10 +183,13 @@ def validate(cfg: DictConfig | Mapping[str, Any]) -> list[str]:
         return validated_steps
 
 
-def _extract_domino_error(
+def _extract_scoped_load_error(
     exc: BaseException,
-    error_type: type[_DominoErrorT],
-) -> _DominoErrorT | None:
+    scoped_load_errors: Sequence[DominoLoadError],
+) -> DominoLoadError | None:
+    if not scoped_load_errors:
+        return None
+    scoped_ids = {id(err) for err in scoped_load_errors}
     stack: list[BaseException] = [exc]
     visited: set[int] = set()
     while stack:
@@ -179,7 +198,7 @@ def _extract_domino_error(
         if current_id in visited:
             continue
         visited.add(current_id)
-        if isinstance(current, error_type):
+        if isinstance(current, DominoLoadError) and current_id in scoped_ids:
             return current
         if current.__context__ is not None:
             stack.append(current.__context__)
@@ -191,8 +210,10 @@ def _extract_domino_error(
 def _raise_omegaconf_error(
     exc: OmegaConfBaseException,
     message: str,
+    *,
+    scoped_load_errors: Sequence[DominoLoadError],
 ) -> NoReturn:
-    load_error = _extract_domino_error(exc, DominoLoadError)
+    load_error = _extract_scoped_load_error(exc, scoped_load_errors)
     if load_error is not None:
         raise load_error from load_error.__cause__
     raise DominoConfigError(message) from exc
@@ -269,11 +290,12 @@ def _scoped_resolvers(
     ctx: Mapping[str, Any],
     step_state: Mapping[str, Any],
     validate_only: bool,
-) -> Iterator[tuple[str, str, str]]:
+) -> Iterator[tuple[str, str, str, list[DominoLoadError]]]:
     scope_id = id(ctx)
     ctx_resolver_name = f"_domino_ctx_{scope_id}"
     callable_resolver_name = f"_domino_callable_{scope_id}"
     placeholder = _CtxPlaceholder(f"__domino_ctx_placeholder_{scope_id}__")
+    scoped_load_errors: list[DominoLoadError] = []
 
     def resolve_ctx_reference(*args: Any) -> Any:
         step_name = step_state["step_name"]
@@ -295,40 +317,45 @@ def _scoped_resolvers(
 
     def resolve_callable_reference(*args: Any) -> Any:
         step_name = step_state["step_name"]
-        if len(args) != 1 or not isinstance(args[0], str) or not args[0]:
-            formatted = ", ".join(repr(arg) for arg in args)
-            if step_name is not None:
-                raise DominoLoadError(
-                    f"Workflow step '{step_name}' has invalid callable interpolation "
-                    f"argument(s): ({formatted})."
-                )
-            raise DominoLoadError(
-                f"Invalid callable interpolation argument(s): ({formatted})."
-            )
-
-        spec = args[0]
-        if step_name is None:
-            if spec.startswith("ctx:"):
-                raise DominoLoadError(
-                    f"Callable spec '{spec}' cannot reference runtime ctx "
-                    "in initial ctx."
-                )
-            return resolve_callable(spec, {})
-
-        if validate_only:
-            resolved = _validate_step_callable_spec(
-                spec,
-                placeholder_marker=str(placeholder),
-                step_name=step_name,
-            )
-            return _noop_callable if resolved is None else resolved
-
         try:
-            return resolve_callable(spec, ctx)
+            if len(args) != 1 or not isinstance(args[0], str) or not args[0]:
+                formatted = ", ".join(repr(arg) for arg in args)
+                if step_name is not None:
+                    raise DominoLoadError(
+                        f"Workflow step '{step_name}' has invalid callable "
+                        f"interpolation argument(s): ({formatted})."
+                    )
+                raise DominoLoadError(
+                    f"Invalid callable interpolation argument(s): ({formatted})."
+                )
+
+            spec = args[0]
+            if step_name is None:
+                if spec.startswith("ctx:"):
+                    raise DominoLoadError(
+                        f"Callable spec '{spec}' cannot reference runtime ctx "
+                        "in initial ctx."
+                    )
+                return resolve_callable(spec, {})
+
+            if validate_only:
+                resolved = _validate_step_callable_spec(
+                    spec,
+                    placeholder_marker=str(placeholder),
+                    step_name=step_name,
+                )
+                return _noop_callable if resolved is None else resolved
+
+            try:
+                return resolve_callable(spec, ctx)
+            except DominoLoadError as exc:
+                raise DominoLoadError(
+                    f"Workflow step '{step_name}' failed to load callable "
+                    f"'{spec}': {exc}"
+                ) from exc
         except DominoLoadError as exc:
-            raise DominoLoadError(
-                f"Workflow step '{step_name}' failed to load callable '{spec}': {exc}"
-            ) from exc
+            scoped_load_errors.append(exc)
+            raise
 
     registered: list[str] = []
     try:
@@ -346,7 +373,12 @@ def _scoped_resolvers(
             use_cache=False,
         )
         registered.append(callable_resolver_name)
-        yield ctx_resolver_name, callable_resolver_name, str(placeholder)
+        yield (
+            ctx_resolver_name,
+            callable_resolver_name,
+            str(placeholder),
+            scoped_load_errors,
+        )
     finally:
         for name in registered:
             OmegaConf.clear_resolver(name)
@@ -369,6 +401,7 @@ def _resolve_oc_node(node: Any) -> Any:
 def _resolve_plain_oc_node_with_pattern(
     node: Any,
     rewritten_pattern: re.Pattern[str],
+    scoped_load_errors: Sequence[DominoLoadError],
 ) -> Any:
     if not OmegaConf.is_config(node):
         return node
@@ -394,11 +427,14 @@ def _resolve_plain_oc_node_with_pattern(
                         resolved_child = node[key]
                     except OmegaConfBaseException as exc:
                         _raise_omegaconf_error(
-                            exc, f"Config ctx failed to resolve: {exc}"
+                            exc,
+                            f"Config ctx failed to resolve: {exc}",
+                            scoped_load_errors=scoped_load_errors,
                         )
                     resolved_dict[key] = _resolve_plain_oc_node_with_pattern(
                         resolved_child,
                         rewritten_pattern,
+                        scoped_load_errors,
                     )
                 else:
                     resolved_dict[key] = raw
@@ -406,6 +442,7 @@ def _resolve_plain_oc_node_with_pattern(
                 resolved_dict[key] = _resolve_plain_oc_node_with_pattern(
                     child,
                     rewritten_pattern,
+                    scoped_load_errors,
                 )
             else:
                 resolved_dict[key] = child._value()
@@ -426,19 +463,26 @@ def _resolve_plain_oc_node_with_pattern(
                         resolved_child = node[index]
                     except OmegaConfBaseException as exc:
                         _raise_omegaconf_error(
-                            exc, f"Config ctx failed to resolve: {exc}"
+                            exc,
+                            f"Config ctx failed to resolve: {exc}",
+                            scoped_load_errors=scoped_load_errors,
                         )
                     resolved_list.append(
                         _resolve_plain_oc_node_with_pattern(
                             resolved_child,
                             rewritten_pattern,
+                            scoped_load_errors,
                         )
                     )
                 else:
                     resolved_list.append(raw)
             elif isinstance(child, (DictConfig, ListConfig)):
                 resolved_list.append(
-                    _resolve_plain_oc_node_with_pattern(child, rewritten_pattern)
+                    _resolve_plain_oc_node_with_pattern(
+                        child,
+                        rewritten_pattern,
+                        scoped_load_errors,
+                    )
                 )
             else:
                 resolved_list.append(child._value())
@@ -447,12 +491,17 @@ def _resolve_plain_oc_node_with_pattern(
     return OmegaConf.to_container(node, resolve=False)
 
 
-def _resolve_plain_oc_node(node: Any, callable_resolver_name: str) -> Any:
+def _resolve_plain_oc_node(
+    node: Any,
+    callable_resolver_name: str,
+    scoped_load_errors: Sequence[DominoLoadError],
+) -> Any:
     if not OmegaConf.is_config(node):
         return node
     return _resolve_plain_oc_node_with_pattern(
         node,
         _rewritten_callable_pattern(callable_resolver_name),
+        scoped_load_errors,
     )
 
 
@@ -528,63 +577,69 @@ def _resolve_nested_plain_callables(
     value: Any,
     get_node: Callable[[], Any],
     callable_resolver_name: str,
+    scoped_load_errors: Sequence[DominoLoadError],
 ) -> Any:
     if isinstance(value, str):
         if _CALLABLE_INTERPOLATION_PATTERN.search(value) is not None:
             try:
                 resolved = get_node()
             except OmegaConfBaseException as exc:
-                _raise_omegaconf_error(exc, f"Config ctx failed to resolve: {exc}")
-            return _resolve_plain_oc_node(resolved, callable_resolver_name)
+                _raise_omegaconf_error(
+                    exc,
+                    f"Config ctx failed to resolve: {exc}",
+                    scoped_load_errors=scoped_load_errors,
+                )
+            return _resolve_plain_oc_node(
+                resolved,
+                callable_resolver_name,
+                scoped_load_errors,
+            )
         return value
 
     if isinstance(value, dict):
-        if not _contains_callable_interpolation(value):
-            return value
-        return {
-            key: (
-                _resolve_nested_plain_callables(
-                    item,
-                    _child_getter(get_node, key),
-                    callable_resolver_name,
-                )
-                if _contains_callable_interpolation(item)
-                else item
+        changed = False
+        resolved_dict: dict[Any, Any] = {}
+        for key, item in value.items():
+            resolved_item = _resolve_nested_plain_callables(
+                item,
+                _child_getter(get_node, key),
+                callable_resolver_name,
+                scoped_load_errors,
             )
-            for key, item in value.items()
-        }
+            if resolved_item is not item:
+                changed = True
+            resolved_dict[key] = resolved_item
+        return resolved_dict if changed else value
 
     if isinstance(value, list):
-        if not _contains_callable_interpolation(value):
-            return value
-        return [
-            (
-                _resolve_nested_plain_callables(
-                    item,
-                    _child_getter(get_node, index),
-                    callable_resolver_name,
-                )
-                if _contains_callable_interpolation(item)
-                else item
+        changed = False
+        resolved_list: list[Any] = []
+        for index, item in enumerate(value):
+            resolved_item = _resolve_nested_plain_callables(
+                item,
+                _child_getter(get_node, index),
+                callable_resolver_name,
+                scoped_load_errors,
             )
-            for index, item in enumerate(value)
-        ]
+            if resolved_item is not item:
+                changed = True
+            resolved_list.append(resolved_item)
+        return resolved_list if changed else value
 
     if isinstance(value, tuple):
-        if not _contains_callable_interpolation(value):
-            return value
-        return tuple(
-            (
-                _resolve_nested_plain_callables(
-                    item,
-                    _child_getter(get_node, index),
-                    callable_resolver_name,
-                )
-                if _contains_callable_interpolation(item)
-                else item
+        changed = False
+        resolved_tuple: list[Any] = []
+        for index, item in enumerate(value):
+            resolved_item = _resolve_nested_plain_callables(
+                item,
+                _child_getter(get_node, index),
+                callable_resolver_name,
+                scoped_load_errors,
             )
-            for index, item in enumerate(value)
-        )
+            if resolved_item is not item:
+                changed = True
+            resolved_tuple.append(resolved_item)
+        return tuple(resolved_tuple) if changed else value
 
     return value
 
@@ -593,6 +648,7 @@ def _resolve_shallow_entries(
     source: Mapping[str, Any],
     get_oc_node: Callable[[], Any],
     callable_resolver_name: str,
+    scoped_load_errors: Sequence[DominoLoadError],
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in source.items():
@@ -600,18 +656,22 @@ def _resolve_shallow_entries(
             try:
                 resolved_value = get_oc_node()[key]
             except OmegaConfBaseException as exc:
-                _raise_omegaconf_error(exc, f"Config ctx failed to resolve: {exc}")
+                _raise_omegaconf_error(
+                    exc,
+                    f"Config ctx failed to resolve: {exc}",
+                    scoped_load_errors=scoped_load_errors,
+                )
             result[key] = _resolve_plain_oc_node(
                 resolved_value,
                 callable_resolver_name,
+                scoped_load_errors,
             )
-        elif isinstance(
-            value, (dict, list, tuple)
-        ) and _contains_callable_interpolation(value):
+        elif isinstance(value, (dict, list, tuple)):
             result[key] = _resolve_nested_plain_callables(
                 value,
                 _child_getter(get_oc_node, key),
                 callable_resolver_name,
+                scoped_load_errors,
             )
         else:
             result[key] = value
@@ -624,6 +684,7 @@ def _parse_initial_config(
     *,
     callable_resolver_name: str,
     isolate_dictconfig_cache: bool,
+    scoped_load_errors: Sequence[DominoLoadError],
 ) -> tuple[dict[str, Any], bool]:
     if isinstance(cfg, DictConfig):
         oc_root, path = _find_oc_root_and_path(cfg)
@@ -652,7 +713,11 @@ def _parse_initial_config(
                     _resolve_oc_node(raw_ctx) if raw_ctx is not None else None
                 )
             except OmegaConfBaseException as exc:
-                _raise_omegaconf_error(exc, f"Config ctx failed to resolve: {exc}")
+                _raise_omegaconf_error(
+                    exc,
+                    f"Config ctx failed to resolve: {exc}",
+                    scoped_load_errors=scoped_load_errors,
+                )
             if resolved_ctx is not None:
                 if not isinstance(resolved_ctx, Mapping):
                     raise DominoConfigError(
@@ -666,7 +731,9 @@ def _parse_initial_config(
                 auto_bind = working_cfg["auto_bind_ctx"]
             except OmegaConfBaseException as exc:
                 _raise_omegaconf_error(
-                    exc, f"Config auto_bind_ctx failed to resolve: {exc}"
+                    exc,
+                    f"Config auto_bind_ctx failed to resolve: {exc}",
+                    scoped_load_errors=scoped_load_errors,
                 )
 
         if not isinstance(auto_bind, bool):
@@ -694,7 +761,11 @@ def _parse_initial_config(
             try:
                 oc = OmegaConf.create(rewritten_input, flags={"allow_objects": True})
             except OmegaConfBaseException as exc:
-                _raise_omegaconf_error(exc, f"Config failed to resolve: {exc}")
+                _raise_omegaconf_error(
+                    exc,
+                    f"Config failed to resolve: {exc}",
+                    scoped_load_errors=scoped_load_errors,
+                )
         return oc
 
     ctx = {}
@@ -705,7 +776,11 @@ def _parse_initial_config(
         try:
             resolved_dc = _resolve_oc_node(_get_oc()["ctx"])
         except OmegaConfBaseException as exc:
-            _raise_omegaconf_error(exc, f"Config ctx failed to resolve: {exc}")
+            _raise_omegaconf_error(
+                exc,
+                f"Config ctx failed to resolve: {exc}",
+                scoped_load_errors=scoped_load_errors,
+            )
         if not isinstance(resolved_dc, Mapping):
             raise DominoConfigError("Config ctx must be a mapping when provided.")
         ctx = dict(resolved_dc)
@@ -714,12 +789,17 @@ def _parse_initial_config(
             raw_ctx,
             lambda: _get_oc()["ctx"],
             callable_resolver_name,
+            scoped_load_errors,
         )
     elif _is_omegaconf_string(raw_ctx):
         try:
             node = _get_oc()["ctx"]
         except OmegaConfBaseException as exc:
-            _raise_omegaconf_error(exc, f"Config ctx failed to resolve: {exc}")
+            _raise_omegaconf_error(
+                exc,
+                f"Config ctx failed to resolve: {exc}",
+                scoped_load_errors=scoped_load_errors,
+            )
         if node is None:
             ctx = {}
         elif isinstance(node, DictConfig):
@@ -729,12 +809,17 @@ def _parse_initial_config(
                     source,
                     lambda: node,
                     callable_resolver_name,
+                    scoped_load_errors,
                 )
             else:
                 try:
                     resolved_node = _resolve_oc_node(node)
                 except OmegaConfBaseException as exc:
-                    _raise_omegaconf_error(exc, f"Config ctx failed to resolve: {exc}")
+                    _raise_omegaconf_error(
+                        exc,
+                        f"Config ctx failed to resolve: {exc}",
+                        scoped_load_errors=scoped_load_errors,
+                    )
                 if not isinstance(resolved_node, Mapping):
                     raise DominoConfigError(
                         "Config ctx must be a mapping when provided."
@@ -753,7 +838,9 @@ def _parse_initial_config(
             auto_bind = _get_oc()["auto_bind_ctx"]
         except OmegaConfBaseException as exc:
             _raise_omegaconf_error(
-                exc, f"Config auto_bind_ctx failed to resolve: {exc}"
+                exc,
+                f"Config auto_bind_ctx failed to resolve: {exc}",
+                scoped_load_errors=scoped_load_errors,
             )
 
     if not isinstance(auto_bind, bool):
@@ -762,14 +849,22 @@ def _parse_initial_config(
     return ctx, auto_bind
 
 
-def _workflow(runtime_cfg: Any) -> Mapping[Any, Any]:
+def _workflow(
+    runtime_cfg: Any,
+    *,
+    scoped_load_errors: Sequence[DominoLoadError],
+) -> Mapping[Any, Any]:
     if "workflow" not in runtime_cfg.keys():
         raise DominoConfigError("Config must define workflow as a mapping.")
 
     try:
         workflow = runtime_cfg["workflow"]
     except OmegaConfBaseException as exc:
-        _raise_omegaconf_error(exc, "Config must define workflow as a mapping.")
+        _raise_omegaconf_error(
+            exc,
+            "Config must define workflow as a mapping.",
+            scoped_load_errors=scoped_load_errors,
+        )
 
     if not isinstance(workflow, Mapping):
         raise DominoConfigError("Config must define workflow as a mapping.")
@@ -782,6 +877,7 @@ def _build_runtime_config(
     *,
     ctx_resolver_name: str,
     callable_resolver_name: str,
+    scoped_load_errors: Sequence[DominoLoadError],
 ) -> Any:
     runtime_config = _rewrite_interpolations(
         config,
@@ -792,7 +888,11 @@ def _build_runtime_config(
     try:
         return OmegaConf.create(runtime_config, flags={"allow_objects": True})
     except OmegaConfBaseException as exc:
-        _raise_omegaconf_error(exc, f"Config failed to resolve: {exc}")
+        _raise_omegaconf_error(
+            exc,
+            f"Config failed to resolve: {exc}",
+            scoped_load_errors=scoped_load_errors,
+        )
 
 
 def _resolve_step(
@@ -800,6 +900,7 @@ def _resolve_step(
     step_name: Any,
     *,
     validate_only: bool = False,
+    scoped_load_errors: Sequence[DominoLoadError],
 ) -> _StepSpec:
     try:
         raw_step = runtime_cfg["workflow"][step_name]
@@ -807,6 +908,7 @@ def _resolve_step(
         _raise_omegaconf_error(
             exc,
             f"Workflow step '{step_name}' failed to resolve configuration: {exc}",
+            scoped_load_errors=scoped_load_errors,
         )
 
     if not isinstance(raw_step, Mapping):
@@ -834,6 +936,7 @@ def _resolve_step(
             _raise_omegaconf_error(
                 exc,
                 f"Workflow step '{step_name}' failed to resolve configuration: {exc}",
+                scoped_load_errors=scoped_load_errors,
             )
         if not isinstance(resolved_obj, Mapping):
             raise DominoConfigError(f"Workflow step '{step_name}' must be a mapping.")
@@ -901,16 +1004,6 @@ def _rewrite_string(
     return rewritten
 
 
-def _contains_callable_interpolation(value: Any) -> bool:
-    if isinstance(value, str):
-        return _CALLABLE_INTERPOLATION_PATTERN.search(value) is not None
-    if isinstance(value, dict):
-        return any(_contains_callable_interpolation(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_contains_callable_interpolation(item) for item in value)
-    return False
-
-
 def _contains_oc_interpolation(
     node: Any,
     *,
@@ -972,40 +1065,28 @@ def _rewrite_oc_interpolations_inplace(
             child = node._get_node(key, validate_access=False)
             if child is None or child._is_none() or child._is_missing():
                 continue
-            if child._is_interpolation():
-                raw = child._value()
-                if _matches_interpolation(
-                    raw,
-                    include_ctx=include_ctx,
-                    include_callable=include_callable,
-                ):
-                    rewritten = _rewrite_string(
-                        raw,
-                        ctx_resolver_name=ctx_resolver_name,
-                        callable_resolver_name=callable_resolver_name,
-                    )
-                    with read_write(node), open_dict(node), read_write(child):
-                        node[key] = rewritten
-            elif isinstance(child, (DictConfig, ListConfig)):
+            if not child._is_interpolation() and isinstance(
+                child, (DictConfig, ListConfig)
+            ):
                 _rewrite_oc_interpolations_inplace(
                     child,
                     ctx_resolver_name=ctx_resolver_name,
                     callable_resolver_name=callable_resolver_name,
                 )
-            else:
-                raw = child._value()
-                if _matches_interpolation(
+                continue
+            raw = child._value()
+            if _matches_interpolation(
+                raw,
+                include_ctx=include_ctx,
+                include_callable=include_callable,
+            ):
+                rewritten = _rewrite_string(
                     raw,
-                    include_ctx=include_ctx,
-                    include_callable=include_callable,
-                ):
-                    rewritten = _rewrite_string(
-                        raw,
-                        ctx_resolver_name=ctx_resolver_name,
-                        callable_resolver_name=callable_resolver_name,
-                    )
-                    with read_write(node), open_dict(node), read_write(child):
-                        node[key] = rewritten
+                    ctx_resolver_name=ctx_resolver_name,
+                    callable_resolver_name=callable_resolver_name,
+                )
+                with read_write(node), open_dict(node), read_write(child):
+                    node[key] = rewritten
         return
 
     if isinstance(node, ListConfig):
@@ -1013,40 +1094,28 @@ def _rewrite_oc_interpolations_inplace(
             child = node._get_node(index, validate_access=False)
             if child is None or child._is_none() or child._is_missing():
                 continue
-            if child._is_interpolation():
-                raw = child._value()
-                if _matches_interpolation(
-                    raw,
-                    include_ctx=include_ctx,
-                    include_callable=include_callable,
-                ):
-                    rewritten = _rewrite_string(
-                        raw,
-                        ctx_resolver_name=ctx_resolver_name,
-                        callable_resolver_name=callable_resolver_name,
-                    )
-                    with read_write(node), read_write(child):
-                        node[index] = rewritten
-            elif isinstance(child, (DictConfig, ListConfig)):
+            if not child._is_interpolation() and isinstance(
+                child, (DictConfig, ListConfig)
+            ):
                 _rewrite_oc_interpolations_inplace(
                     child,
                     ctx_resolver_name=ctx_resolver_name,
                     callable_resolver_name=callable_resolver_name,
                 )
-            else:
-                raw = child._value()
-                if _matches_interpolation(
+                continue
+            raw = child._value()
+            if _matches_interpolation(
+                raw,
+                include_ctx=include_ctx,
+                include_callable=include_callable,
+            ):
+                rewritten = _rewrite_string(
                     raw,
-                    include_ctx=include_ctx,
-                    include_callable=include_callable,
-                ):
-                    rewritten = _rewrite_string(
-                        raw,
-                        ctx_resolver_name=ctx_resolver_name,
-                        callable_resolver_name=callable_resolver_name,
-                    )
-                    with read_write(node), read_write(child):
-                        node[index] = rewritten
+                    ctx_resolver_name=ctx_resolver_name,
+                    callable_resolver_name=callable_resolver_name,
+                )
+                with read_write(node), read_write(child):
+                    node[index] = rewritten
 
 
 def _rewrite_interpolations(
@@ -1079,10 +1148,22 @@ def _rewrite_interpolations(
                     callable_resolver_name=callable_resolver_name,
                 )
             return value
-        if _contains_oc_interpolation(
+        if include_ctx and _contains_oc_interpolation(
             value,
-            include_ctx=include_ctx,
-            include_callable=include_callable,
+            include_ctx=True,
+            include_callable=False,
+        ):
+            raw = OmegaConf.to_container(value, resolve=False)
+            return _rewrite_interpolations(
+                raw,
+                ctx_resolver_name=ctx_resolver_name,
+                callable_resolver_name=callable_resolver_name,
+                preserve_non_dict_mappings=preserve_non_dict_mappings,
+            )
+        if include_callable and _contains_oc_interpolation(
+            value,
+            include_ctx=False,
+            include_callable=True,
         ):
             oc_root, path = _find_oc_root_and_path(value)
             copied_root = _clone_oc_root(oc_root)

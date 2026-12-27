@@ -2299,3 +2299,61 @@ def test_run_type_error_sorts_mixed_type_bound_kwargs_keys():
     assert "pprint:pformat" in msg
     assert "bound kwargs keys [1, 'object']" in msg
     assert isinstance(exc_info.value.__cause__, TypeError)
+
+
+def test_embedded_structured_kwargs_with_ctx_preserves_runtime_value_and_validates():
+    @dataclass
+    class Options:
+        object: int = "${ctx.value}"  # type: ignore[assignment]
+
+    str_cfg = {
+        "ctx": {"value": "10"},
+        "workflow": {
+            "show": {
+                "callable": "pprint:pformat",
+                "kwargs": OmegaConf.structured(Options),
+            }
+        },
+    }
+    float_cfg = {
+        "ctx": {"value": 10.5},
+        "workflow": {
+            "show": {
+                "callable": "pprint:pformat",
+                "kwargs": OmegaConf.structured(Options),
+            }
+        },
+    }
+    int_cfg = {
+        "ctx": {"value": 10},
+        "workflow": {
+            "show": {
+                "callable": "pprint:pformat",
+                "kwargs": OmegaConf.structured(Options),
+            }
+        },
+    }
+
+    assert validate(str_cfg) == ["show"]
+    assert validate(int_cfg) == ["show"]
+    assert run(str_cfg)["show"] == "'10'"
+    assert run(float_cfg)["show"] == "10.5"
+    assert run(int_cfg)["show"] == "10"
+
+
+@pytest.mark.parametrize("api", [run, validate])
+def test_unrelated_active_load_error_does_not_mask_config_error(api):
+    cfg = {
+        "workflow": {
+            "show": {
+                "callable": "pprint:pformat",
+                "kwargs": {"object": "${missing}"},
+            }
+        }
+    }
+
+    try:
+        raise DominoLoadError("earlier unrelated failure")
+    except DominoLoadError:
+        with pytest.raises(DominoConfigError, match="show.*missing"):
+            api(cfg)
