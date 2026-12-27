@@ -217,9 +217,10 @@ domino --config-path conf/workflow --config-name my_workflow ~workflow.save
 ```
 
 Use `--dry-run` to validate the composed config via `domino.validate(cfg)` and
-log the validated step plan to `stderr` without running any step. Use Hydra's
-native `~workflow.<step>` override to skip an individual step (Domino does not
-add an `enabled` step key).
+log the validated step plan to `stderr` without running any step (Domino writes
+nothing to `stdout`; validating static `module:target` callables still imports
+those modules). Use Hydra's native `~workflow.<step>` override to skip an
+individual step (Domino does not add an `enabled` step key).
 
 ## Config Pattern
 

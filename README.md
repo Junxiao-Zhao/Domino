@@ -18,8 +18,9 @@ domino --config-path examples/conf --config-name config ~workflow.func2
 ```
 
 - `--dry-run` validates the composed config via `domino.validate(cfg)` and logs
-  the validated step plan to `stderr` without running any step (keeping `stdout`
-  clean).
+  the validated step plan to `stderr` without running any step (Domino writes
+  nothing to `stdout`; validating static `module:target` callables still imports
+  those modules).
 - Use Hydra's native `~workflow.<step>` override to skip an individual step;
   `domino` does not add an `enabled` step key.
 

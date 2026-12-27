@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import logging
 import sys
 from collections.abc import Sequence
@@ -39,8 +38,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     logger.info("Loaded config:\n%s", OmegaConf.to_yaml(cfg, resolve=False).rstrip())
     if args.dry_run:
-        with contextlib.redirect_stdout(sys.stderr):
-            steps = validate(cfg)
+        steps = validate(cfg)
         if steps:
             logger.info(
                 "Dry-run validation passed (%d steps): %s",

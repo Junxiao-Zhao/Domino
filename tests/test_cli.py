@@ -314,8 +314,6 @@ def test_python_m_domino_dry_run_validates_without_executing_steps(tmp_path):
             """
             from pathlib import Path
 
-            print("module import printed to stdout")
-
             def make_client(marker_path, **kwargs):
                 Path(marker_path).write_text("make_client", encoding="utf-8")
                 print("make_client executed")
@@ -365,7 +363,6 @@ def test_python_m_domino_dry_run_validates_without_executing_steps(tmp_path):
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == ""
     assert "Loaded config:" in completed.stderr
-    assert "module import printed to stdout" in completed.stderr
     assert (
         "Dry-run validation passed (3 steps): init_client, fetch, finalize"
         in completed.stderr
