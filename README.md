@@ -90,8 +90,9 @@ and `return_key`, loads static `module:target` step callables and static
 `${callable:module:target}` in kwargs, checks non-`ctx` interpolations, and
 syntax-checks `ctx:object.method` and `${ctx.*}` without executing any step.
 
-During execution, `run()` logs step and workflow elapsed timing to `stderr`:
-`Finish step <name> (0.01s).` and `Finished workflow (<n> steps, 0.02s).`.
+During execution, `run()` emits step and workflow elapsed timing as `INFO` logs
+(`Finish step <name> (0.01s).` and `Finished workflow (<n> steps, 0.02s).`); the
+CLI routes these logs to `stderr`.
 On `TypeError` during step invocation, `run()` raises `DominoExecutionError`
 including the bound kwargs keys and `auto_bind_ctx` value.
 

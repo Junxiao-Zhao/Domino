@@ -285,6 +285,26 @@ def test_main_does_not_duplicate_or_leak_config_with_root_stdout_handler(monkeyp
         root_logger.setLevel(original_root_level)
 
 
+def _run_cli(cwd: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "domino",
+            "--config-path",
+            "conf",
+            "--config-name",
+            "config",
+            *extra_args,
+        ],
+        cwd=cwd,
+        env=_cli_env(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
 def test_python_m_domino_dry_run_validates_without_executing_steps(tmp_path):
     conf_dir = tmp_path / "conf"
     conf_dir.mkdir()
@@ -293,6 +313,8 @@ def test_python_m_domino_dry_run_validates_without_executing_steps(tmp_path):
         textwrap.dedent(
             """
             from pathlib import Path
+
+            print("module import printed to stdout")
 
             def make_client(marker_path, **kwargs):
                 Path(marker_path).write_text("make_client", encoding="utf-8")
@@ -338,27 +360,12 @@ def test_python_m_domino_dry_run_validates_without_executing_steps(tmp_path):
         encoding="utf-8",
     )
 
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "domino",
-            "--config-path",
-            "conf",
-            "--config-name",
-            "config",
-            "--dry-run",
-        ],
-        cwd=tmp_path,
-        env=_cli_env(),
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    completed = _run_cli(tmp_path, "--dry-run")
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == ""
     assert "Loaded config:" in completed.stderr
+    assert "module import printed to stdout" in completed.stderr
     assert (
         "Dry-run validation passed (3 steps): init_client, fetch, finalize"
         in completed.stderr
@@ -380,23 +387,7 @@ def test_python_m_domino_dry_run_empty_workflow(tmp_path):
         encoding="utf-8",
     )
 
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "domino",
-            "--config-path",
-            "conf",
-            "--config-name",
-            "config",
-            "--dry-run",
-        ],
-        cwd=tmp_path,
-        env=_cli_env(),
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    completed = _run_cli(tmp_path, "--dry-run")
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == ""
@@ -437,23 +428,7 @@ def test_python_m_domino_dry_run_fails_on_bad_config_without_side_effects(tmp_pa
         encoding="utf-8",
     )
 
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "domino",
-            "--config-path",
-            "conf",
-            "--config-name",
-            "config",
-            "--dry-run",
-        ],
-        cwd=tmp_path,
-        env=_cli_env(),
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    completed = _run_cli(tmp_path, "--dry-run")
 
     assert completed.returncode != 0
     assert completed.stdout == ""
@@ -507,23 +482,7 @@ def test_python_m_domino_dry_run_fails_on_bad_callable_without_side_effects(
         encoding="utf-8",
     )
 
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "domino",
-            "--config-path",
-            "conf",
-            "--config-name",
-            "config",
-            "--dry-run",
-        ],
-        cwd=tmp_path,
-        env=_cli_env(),
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    completed = _run_cli(tmp_path, "--dry-run")
 
     assert completed.returncode != 0
     assert completed.stdout == ""
@@ -579,47 +538,14 @@ def test_python_m_domino_hydra_tilde_override_removes_step(tmp_path):
         encoding="utf-8",
     )
 
-    dry_run = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "domino",
-            "--config-path",
-            "conf",
-            "--config-name",
-            "config",
-            "--dry-run",
-            "~workflow.second",
-        ],
-        cwd=tmp_path,
-        env=_cli_env(),
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    dry_run = _run_cli(tmp_path, "--dry-run", "~workflow.second")
 
     assert dry_run.returncode == 0, dry_run.stderr
     assert dry_run.stdout == ""
     assert "Dry-run validation passed (2 steps): first, third" in dry_run.stderr
     assert not log_path.exists()
 
-    executed = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "domino",
-            "--config-path",
-            "conf",
-            "--config-name",
-            "config",
-            "~workflow.second",
-        ],
-        cwd=tmp_path,
-        env=_cli_env(),
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    executed = _run_cli(tmp_path, "~workflow.second")
 
     assert executed.returncode == 0, executed.stderr
     assert executed.stdout.splitlines() == ["first", "third"]

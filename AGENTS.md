@@ -30,7 +30,7 @@ pytest tests/test_loader.py -q
 pytest tests/test_runner.py -q
 pytest tests/test_cli.py -q
 domino --config-path examples/conf --config-name config --dry-run
-domino --config-path examples/conf --config-name config ~workflow.<step>
+domino --config-path examples/conf --config-name config ~workflow.func2
 python -m domino --config-path examples/conf --config-name config
 ```
 
@@ -58,7 +58,8 @@ python -m domino --config-path examples/conf --config-name config
   without executing steps.
 - **Logging**: Configure stdlib logging on the `'domino'` logger writing to
   `stderr` (without duplicating handlers) so `stdout` stays clean for workflow
-  step output. `run()` logs step/workflow elapsed timing to `stderr`.
+  step output. `run()` emits step/workflow elapsed timing via stdlib `INFO`
+  logging (written to `stderr` under the CLI).
 - **Context & kwargs**: All explicit step `kwargs` are passed through unchanged
   (even undeclared keys); `ctx` only fills missing declared parameters (or the
   full `ctx` mapping if a parameter is named `ctx`). Resolve `${ctx.xxx}` and

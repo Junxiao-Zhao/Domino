@@ -374,8 +374,9 @@ domino --config-path conf/workflow --config-name my_workflow --dry-run
 domino --config-path conf/workflow --config-name my_workflow
 ```
 
-`run()` logs step and workflow elapsed timing to `stderr`:
-`Finish step <name> (0.01s).` and `Finished workflow (<n> steps, 0.02s).`.
+`run()` emits step and workflow elapsed timing as `INFO` logs
+(`Finish step <name> (0.01s).` and `Finished workflow (<n> steps, 0.02s).`),
+which the CLI writes to `stderr`.
 
 If the target project uses tests, add at least one smoke test that runs the
 workflow or calls the step functions with representative `ctx` values.
@@ -386,8 +387,9 @@ Common failures:
   wrong, or the target is not callable.
 - `DominoConfigError`: workflow config shape or `return_key` handling is invalid.
 - `DominoExecutionError`: a step raised at runtime. On `TypeError`, the error
-  message includes the bound kwargs keys and `auto_bind_ctx` value; add
-  `**kwargs` or remove the extra config key.
+  message includes the underlying error, bound kwargs keys, and `auto_bind_ctx`
+  value; for unexpected-keyword errors, add `**kwargs` or remove the extra
+  config key, and otherwise inspect the underlying error.
 
 Do not commit `docs/plans`. Treat plan files as coordination artifacts outside
 the deliverable history.
