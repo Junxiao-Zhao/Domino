@@ -1,8 +1,20 @@
+import logging
 import os
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+
+from domino.cli import _configure_logging
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _cli_env() -> dict[str, str]:
+    return {
+        **os.environ,
+        "PYTHONPATH": str(REPO_ROOT / "src"),
+    }
 
 
 def test_python_m_domino_runs_hydra_config(tmp_path):
@@ -32,10 +44,6 @@ def test_python_m_domino_runs_hydra_config(tmp_path):
         ),
         encoding="utf-8",
     )
-    env = {
-        **os.environ,
-        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
-    }
 
     completed = subprocess.run(
         [
@@ -48,16 +56,18 @@ def test_python_m_domino_runs_hydra_config(tmp_path):
             "config",
         ],
         cwd=tmp_path,
-        env=env,
+        env=_cli_env(),
         text=True,
         capture_output=True,
         check=False,
     )
 
     assert completed.returncode == 0, completed.stderr
-    assert "ctx:" in completed.stdout
-    assert "name: Ada" in completed.stdout
-    assert "workflow:" in completed.stdout
+    assert "ctx:" in completed.stderr
+    assert "name: Ada" in completed.stderr
+    assert "workflow:" in completed.stderr
+    assert "ctx:" not in completed.stdout
+    assert "workflow:" not in completed.stdout
     assert "hello Ada" in completed.stdout
 
 
@@ -95,10 +105,6 @@ def test_python_m_domino_prints_unresolved_runtime_ctx_references(tmp_path):
         ),
         encoding="utf-8",
     )
-    env = {
-        **os.environ,
-        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
-    }
 
     completed = subprocess.run(
         [
@@ -111,12 +117,121 @@ def test_python_m_domino_prints_unresolved_runtime_ctx_references(tmp_path):
             "config",
         ],
         cwd=tmp_path,
-        env=env,
+        env=_cli_env(),
         text=True,
         capture_output=True,
         check=False,
     )
 
     assert completed.returncode == 0, completed.stderr
-    assert "${ctx.name}" in completed.stdout
+    assert "${ctx.name}" in completed.stderr
+    assert "${ctx.name}" not in completed.stdout
     assert "hello Ada" in completed.stdout
+
+
+def test_python_m_domino_passes_hydra_overrides(tmp_path):
+    conf_dir = tmp_path / "conf"
+    conf_dir.mkdir()
+    (tmp_path / "steps.py").write_text(
+        textwrap.dedent(
+            """
+            def hello(name, **kwargs):
+                print(f"hello {name}")
+                return name
+            """
+        ),
+        encoding="utf-8",
+    )
+    (conf_dir / "config.yaml").write_text(
+        textwrap.dedent(
+            """
+            ctx:
+              name: Ada
+            workflow:
+              greet:
+                callable: "steps.py:hello"
+                kwargs: {}
+                return_key: null
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "domino",
+            "--config-path",
+            "conf",
+            "--config-name",
+            "config",
+            "ctx.name=Grace",
+        ],
+        cwd=tmp_path,
+        env=_cli_env(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "name: Grace" in completed.stderr
+    assert "name: Ada" not in completed.stderr
+    assert "ctx:" not in completed.stdout
+    assert "workflow:" not in completed.stdout
+    assert "hello Grace" in completed.stdout
+    assert "hello Ada" not in completed.stdout
+
+
+def test_python_m_domino_runs_example_config():
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "domino",
+            "--config-path",
+            "examples/conf",
+            "--config-name",
+            "config",
+        ],
+        cwd=REPO_ROOT,
+        env=_cli_env(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "work_dir: /tmp/domino" in completed.stderr
+    assert "workflow:" in completed.stderr
+    assert "work_dir: /tmp/domino" not in completed.stdout
+    assert "workflow:" not in completed.stdout
+
+
+def test_configure_logging_is_idempotent_and_uses_stderr():
+    package_logger = logging.getLogger("domino")
+    original_handlers = list(package_logger.handlers)
+    original_level = package_logger.level
+    try:
+        package_logger.handlers.clear()
+        package_logger.setLevel(logging.NOTSET)
+
+        first = _configure_logging()
+        second = _configure_logging()
+
+        assert first is package_logger
+        assert second is package_logger
+        assert package_logger.level == logging.INFO
+        assert len(package_logger.handlers) == 1
+        handler = package_logger.handlers[0]
+        assert isinstance(handler, logging.StreamHandler)
+        assert handler.stream is sys.stderr
+
+        package_logger.setLevel(logging.WARNING)
+        _configure_logging()
+        assert package_logger.level == logging.WARNING
+        assert len(package_logger.handlers) == 1
+    finally:
+        package_logger.handlers[:] = original_handlers
+        package_logger.setLevel(original_level)

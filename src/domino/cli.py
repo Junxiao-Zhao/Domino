@@ -1,17 +1,33 @@
 from __future__ import annotations
 
 import argparse
+import logging
+import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 from domino.runner import run
 
+logger = logging.getLogger(__name__)
+
+
+def _configure_logging() -> logging.Logger:
+    package_logger = logging.getLogger("domino")
+    if package_logger.level == logging.NOTSET:
+        package_logger.setLevel(logging.INFO)
+    if not package_logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        package_logger.addHandler(handler)
+    return package_logger
+
 
 def main(argv: Sequence[str] | None = None) -> None:
     args, overrides = _parse_args(argv)
+    _configure_logging()
     config_dir = Path(args.config_path)
     if not config_dir.is_absolute():
         config_dir = Path.cwd() / config_dir
@@ -19,7 +35,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     with initialize_config_dir(config_dir=str(config_dir.resolve()), version_base=None):
         cfg = compose(config_name=args.config_name, overrides=list(overrides))
 
-    print(OmegaConf.to_yaml(cfg, resolve=False))
+    logger.info("Loaded config:\n%s", OmegaConf.to_yaml(cfg, resolve=False).rstrip())
     run(cfg)
 
 

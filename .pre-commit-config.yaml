@@ -3,12 +3,6 @@ repos:
     rev: "v0.12.2"
     hooks:
       - id: ruff
-        args: ["--fix", "--show-fixes", "--output-format=full", "--select", "I"]
+        args: ["--fix", "--show-fixes", "--output-format=full"]
         exclude: ^.*\.(ipynb)$
       - id: ruff-format
-
-  - repo: https://github.com/PyCQA/isort
-    rev: 5.12.0
-    hooks:
-      - id: isort
-        args: [--profile=black]
