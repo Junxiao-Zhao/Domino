@@ -2,18 +2,20 @@ import logging
 import re
 import textwrap
 import threading
-from collections import UserDict
+from collections import UserDict, UserList, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
-from omegaconf import II, OmegaConf
+from omegaconf import II, MISSING, DictConfig, OmegaConf
 from omegaconf.basecontainer import BaseContainer
 
 from domino import runner as runner_module
 from domino.exceptions import DominoConfigError, DominoExecutionError, DominoLoadError
-from domino.runner import run, validate
+from domino.runner import resolve_objective, run, validate
 
 
 def write_steps(tmp_path):
@@ -2483,3 +2485,882 @@ def test_unrelated_active_load_error_does_not_mask_config_error(api):
     except DominoLoadError:
         with pytest.raises(DominoConfigError, match="show.*missing"):
             api(cfg)
+
+
+class _CustomSequence(Sequence[Any]):
+    def __init__(self, items: list[Any]) -> None:
+        self._items = items
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._items[index]
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
+class _NoDeepCopy:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+        self.calls += 1
+        raise AssertionError("opaque object must not be deepcopied")
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+@pytest.mark.parametrize("extra", [{}, {"objective": None}])
+def test_resolve_objective_omitted_or_none_returns_none(use_dict_config, extra):
+    raw_cfg = {**extra, "workflow": {}}
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+
+    assert validate(cfg) == []
+    assert resolve_objective(cfg, {}) is None
+    assert not _domino_resolver_names()
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+def test_resolve_objective_scalar_preserves_types_and_identity(use_dict_config):
+    opaque = object()
+    pair = (1, 2)
+    ctx: dict[str, Any] = {
+        "loss": 0.25,
+        "flag": False,
+        "zero": 0,
+        "zero_float": 0.0,
+        "none_val": None,
+        "pair": pair,
+        "opaque": opaque,
+        "nested": {"scores": [10, (20, 30)], "lc": OmegaConf.create([40, 50])},
+        "obj": SimpleNamespace(metrics={"f1": 0.9}),
+    }
+    cases = [
+        ("ctx.loss", 0.25, float),
+        ("ctx.flag", False, bool),
+        ("ctx.zero", 0, int),
+        ("ctx.zero_float", 0.0, float),
+        ("ctx.none_val", None, type(None)),
+        ("ctx.pair", pair, tuple),
+        ("ctx.opaque", opaque, object),
+        ("ctx.nested.scores.0", 10, int),
+        ("ctx.nested.scores.1.1", 30, int),
+        ("ctx.nested.lc.1", 50, int),
+        ("ctx.obj.metrics.f1", 0.9, float),
+    ]
+    for spec, expected, expected_type in cases:
+        raw_cfg = {"objective": spec, "workflow": {}}
+        cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+        assert validate(cfg) == []
+        result = resolve_objective(cfg, ctx)
+        assert result == expected
+        assert type(result) is expected_type
+        if expected in (opaque, pair):
+            assert result is expected
+
+
+def test_resolve_objective_supports_userdict_and_mappingproxy_cfg_and_ctx():
+    ctx = MappingProxyType({"metrics": UserDict({"loss": 1.5})})
+    cfg_ud = UserDict({"objective": "ctx.metrics.loss", "workflow": {}})
+    cfg_mp = MappingProxyType({"objective": "ctx.metrics.loss", "workflow": {}})
+
+    assert resolve_objective(cfg_ud, ctx) == 1.5
+    assert resolve_objective(cfg_mp, ctx) == 1.5
+    assert validate(cfg_ud) == []
+    assert validate(cfg_mp) == []
+
+
+@pytest.mark.parametrize(
+    "raw_objective",
+    [
+        ["ctx.loss"],
+        ("ctx.loss",),
+        UserList(["ctx.loss"]),
+        OmegaConf.create(["ctx.loss"]),
+        _CustomSequence(["ctx.loss"]),
+    ],
+)
+def test_resolve_objective_single_element_sequence_returns_single_tuple(raw_objective):
+    pair = (1, 2)
+    cfg = {"objective": raw_objective, "workflow": {}}
+    result = resolve_objective(cfg, {"loss": pair})
+    assert result == (pair,)
+    assert isinstance(result, tuple)
+    assert len(result) == 1
+    assert result[0] is pair
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+def test_resolve_objective_multi_element_sequence_preserves_order_and_identity(
+    use_dict_config,
+):
+    opaque = object()
+    raw_cfg = {
+        "objective": ["ctx.loss", "ctx.flag", "ctx.none_val", "ctx.opaque", "ctx.n"],
+        "workflow": {},
+    }
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+    ctx = {"loss": 0.1, "flag": True, "none_val": None, "opaque": opaque, "n": 7}
+
+    assert validate(cfg) == []
+    result = resolve_objective(cfg, ctx)
+    assert result == (0.1, True, None, opaque, 7)
+    assert isinstance(result, tuple)
+    assert result[1] is True
+    assert result[2] is None
+    assert result[3] is opaque
+    assert type(result[4]) is int
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+@pytest.mark.parametrize(
+    ("raw_cfg", "ctx", "expected"),
+    [
+        (
+            {
+                "target": "ctx.loss",
+                "objective": "${target}",
+                "workflow": {},
+            },
+            {"loss": 0.5},
+            0.5,
+        ),
+        (
+            {
+                "metric": "loss",
+                "objective": "ctx.${metric}",
+                "workflow": {},
+            },
+            {"loss": 0.25},
+            0.25,
+        ),
+        (
+            {
+                "group": "val",
+                "metric": "acc",
+                "objective": "ctx.${group}.${metric}",
+                "workflow": {},
+            },
+            {"val": {"acc": 0.91}},
+            0.91,
+        ),
+        (
+            {
+                "metric": "loss",
+                "targets": ["ctx.${metric}", "ctx.acc"],
+                "objective": "${targets}",
+                "workflow": {},
+            },
+            {"loss": 0.2, "acc": 0.8},
+            (0.2, 0.8),
+        ),
+        (
+            {
+                "metric": "acc",
+                "objective": ["ctx.loss", "ctx.${metric}"],
+                "workflow": {},
+            },
+            {"loss": 0.2, "acc": 0.8},
+            (0.2, 0.8),
+        ),
+        (
+            {
+                "target": None,
+                "objective": "${target}",
+                "workflow": {},
+            },
+            {},
+            None,
+        ),
+    ],
+)
+def test_resolve_objective_static_omegaconf_interpolations(
+    use_dict_config, raw_cfg, ctx, expected
+):
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+    assert validate(cfg) == []
+    assert resolve_objective(cfg, ctx) == expected
+    assert not _domino_resolver_names()
+
+
+def test_resolve_objective_plain_mapping_special_containers_and_interpolations():
+    ctx = {"loss": 0.3, "acc": 0.9}
+    other = OmegaConf.create({"metric": "other", "targets": ["ctx.${metric}"]})
+    configs = [
+        (
+            {
+                "metric": "loss",
+                "objective": ("ctx.${metric}", "ctx.acc"),
+                "workflow": {},
+            },
+            (0.3, 0.9),
+        ),
+        (
+            {
+                "metric": "loss",
+                "objective": other.targets,
+                "workflow": {},
+            },
+            (0.3,),
+        ),
+        (
+            {
+                "target": "ctx.loss",
+                "objective": [DictConfig("${target}"), "ctx.acc"],
+                "workflow": {},
+            },
+            (0.3, 0.9),
+        ),
+    ]
+    for cfg, expected in configs:
+        assert validate(cfg) == []
+        assert resolve_objective(cfg, ctx) == expected
+    assert other.targets._parent is other
+    assert other.targets[0] == "ctx.other"
+
+
+def test_resolve_objective_sub_dictconfig_and_struct_readonly_configs():
+    root = OmegaConf.create(
+        {
+            "metric": "loss",
+            "group": {
+                "metric": "acc",
+                "job": {
+                    "objective": ["ctx.${...metric}", "ctx.${....metric}"],
+                    "ctx": {},
+                    "workflow": {},
+                },
+            },
+        }
+    )
+    OmegaConf.set_struct(root.group.job, True)
+    OmegaConf.set_readonly(root.group.job, True)
+
+    assert validate(root.group.job) == []
+    assert resolve_objective(root.group.job, {"acc": 0.9, "loss": 0.1}) == (0.9, 0.1)
+
+    aliased = OmegaConf.create(
+        {
+            "metric": "outer",
+            "group": {"metric": "loss", "targets": ["ctx.${..metric}"]},
+            "objective": "${group.targets}",
+            "workflow": {},
+        }
+    )
+    OmegaConf.set_struct(aliased, True)
+    OmegaConf.set_readonly(aliased, True)
+    assert validate(aliased) == []
+    assert resolve_objective(aliased, {"loss": 0.4, "outer": 9.0}) == (0.4,)
+
+
+def test_resolve_objective_ignores_unrelated_workflow_and_does_not_deepcopy_opaque():
+    opaque = _NoDeepCopy()
+    plain_cfg = {
+        "metric": "loss",
+        "objective": "ctx.${metric}",
+        "ctx": {"opaque": opaque},
+        "workflow": {
+            "bad": {
+                "callable": "no_such_module_domino:missing",
+                "kwargs": {"x": "${ctx.later}", "y": "${missing}"},
+            }
+        },
+    }
+    assert resolve_objective(plain_cfg, {"loss": 1.25}) == 1.25
+    assert opaque.calls == 0
+
+    dc_cfg = OmegaConf.create(
+        {
+            "objective": "ctx.loss",
+            "ctx": {"opaque": opaque},
+            "workflow": {
+                "bad": {
+                    "callable": "no_such_module_domino:missing",
+                    "kwargs": {"x": "${ctx.later}", "y": "${missing}"},
+                }
+            },
+        },
+        flags={"allow_objects": True},
+    )
+    assert resolve_objective(dc_cfg, {"loss": 2.5}) == 2.5
+    assert opaque.calls == 0
+
+
+def test_validate_objective_preserves_cold_and_warm_resolver_cache():
+    calls = 0
+
+    def cached_metric() -> str:
+        nonlocal calls
+        calls += 1
+        return "loss"
+
+    resolver_name = "test_domino_objective_cache"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        cached_metric,
+        replace=True,
+        use_cache=True,
+    )
+    try:
+        root = OmegaConf.create(
+            {
+                "metric": f"${{{resolver_name}:}}",
+                "job": {
+                    "objective": "ctx.${metric}",
+                    "ctx": {},
+                    "workflow": {},
+                },
+            }
+        )
+        assert validate(root.job) == []
+        assert dict(root._metadata.resolver_cache) == {}
+        assert dict(root.job._metadata.resolver_cache) == {}
+        assert calls == 1
+
+        # Warm the cache once on root and verify validate() reuses it without re-calling.
+        assert root["metric"] == "loss"
+        assert calls == 2
+        assert validate(root.job) == []
+        assert calls == 2
+        assert resolve_objective(root.job, {"loss": 0.75}) == 0.75
+        assert calls == 2
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
+
+
+def test_validate_objective_no_interpolation_does_not_clone_or_touch_cache():
+    opaque = _NoDeepCopy()
+    cfg = OmegaConf.create(
+        {
+            "objective": ["ctx.loss", "ctx.acc"],
+            "unused": "${test_domino_never_called:}",
+            "ctx": {"opaque": opaque},
+            "workflow": {},
+        },
+        flags={"allow_objects": True},
+    )
+
+    called = False
+
+    def never_called() -> str:
+        nonlocal called
+        called = True
+        return "x"
+
+    OmegaConf.register_new_resolver(
+        "test_domino_never_called",
+        never_called,
+        replace=True,
+        use_cache=True,
+    )
+    try:
+        assert validate(cfg) == []
+        assert not called
+        assert dict(cfg._metadata.resolver_cache) == {}
+        assert opaque.calls == 0
+    finally:
+        OmegaConf.clear_resolver("test_domino_never_called")
+
+
+def test_run_returns_full_ctx_unchanged_with_objective_configured(
+    tmp_path, monkeypatch
+):
+    steps = write_steps(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = OmegaConf.create(
+        {
+            "ctx": {"work_dir": "/tmp/work"},
+            "objective": ["ctx.size", "ctx.value"],
+            "workflow": {
+                "func1": {
+                    "callable": f"{steps.name}:make_base",
+                    "return_key": None,
+                },
+                "func2": {
+                    "callable": f"{steps.name}:split_value",
+                    "return_key": ["value", "size"],
+                },
+            },
+        }
+    )
+
+    assert validate(cfg) == ["func1", "func2"]
+    ctx = run(cfg)
+    assert set(ctx.keys()) == {"work_dir", "func1", "value", "size"}
+    assert ctx["value"] == "/tmp/work/base"
+    assert ctx["size"] == len("/tmp/work/base")
+    assert resolve_objective(cfg, ctx) == (len("/tmp/work/base"), "/tmp/work/base")
+
+
+@pytest.mark.parametrize(
+    "bad_cfg",
+    [
+        None,
+        ["not", "a", "mapping"],
+        "not-a-mapping",
+        123,
+        OmegaConf.create(["not", "a", "mapping"]),
+        DictConfig(None),
+        DictConfig("???"),
+    ],
+)
+def test_resolve_objective_rejects_non_mapping_cfg(bad_cfg):
+    with pytest.raises(DominoConfigError, match=r"^Config must be a mapping\.$"):
+        resolve_objective(bad_cfg, {})
+
+
+@pytest.mark.parametrize(
+    "bad_ctx",
+    [
+        None,
+        [],
+        "bad",
+        123,
+        OmegaConf.create(["a"]),
+        DictConfig(None),
+        DictConfig("???"),
+    ],
+)
+@pytest.mark.parametrize("cfg", [{"workflow": {}}, {"objective": "ctx.loss"}])
+def test_resolve_objective_rejects_non_mapping_ctx(bad_ctx, cfg):
+    with pytest.raises(DominoConfigError, match=r"objective.*ctx") as exc_info:
+        resolve_objective(cfg, bad_ctx)
+    assert "Workflow step" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+@pytest.mark.parametrize(
+    "bad_objective",
+    [
+        0,
+        1.5,
+        True,
+        False,
+        {"path": "ctx.loss"},
+        {1, 2},
+        b"ctx.loss",
+        bytearray(b"ctx.loss"),
+        memoryview(b"ctx.loss"),
+        object(),
+        [],
+        (),
+        UserList([]),
+        ["ctx.a", None],
+        ["ctx.a", 123],
+        ["ctx.a", True],
+        ["ctx.a", ["ctx.b"]],
+        ["ctx.a", {"k": "v"}],
+        range(3),
+        "",
+        "loss",
+        "ctx",
+        "ctx:loss",
+        ["ctx.a", "loss"],
+        "ctx.",
+        "ctx..a",
+        "ctx.a.",
+        "ctx.a..b",
+        ["ctx.ok", "ctx.a..b"],
+        "???",
+        ["ctx.a", "???"],
+        "${missing}",
+        "ctx.${missing}",
+        ["ctx.a", "${missing}"],
+        "${ctx.foo}",
+        "${callable:builtins:len}",
+    ],
+)
+def test_objective_rejects_invalid_specs_in_validate_and_resolve(
+    use_dict_config, bad_objective
+):
+    cfg: Any = (
+        OmegaConf.create(
+            {"objective": bad_objective, "workflow": {}},
+            flags={"allow_objects": True},
+        )
+        if use_dict_config
+        else {"objective": bad_objective, "workflow": {}}
+    )
+
+    for fn in (validate, lambda c: resolve_objective(c, {"foo": 0.5, "a": 1, "ok": 1})):
+        with pytest.raises(DominoConfigError, match="objective") as exc_info:
+            fn(cfg)
+        assert "Workflow step" not in str(exc_info.value)
+    assert not _domino_resolver_names()
+
+
+def test_objective_rejects_indirect_missing_none_item_and_static_ctx_interpolation():
+    @dataclass
+    class MissingObjectiveCfg:
+        objective: str = MISSING
+        workflow: dict[str, Any] = field(default_factory=dict)
+
+    cases = [
+        {"missing_ref": "???", "objective": "${missing_ref}", "workflow": {}},
+        {"none_ref": None, "objective": ["ctx.a", "${none_ref}"], "workflow": {}},
+        {"ctx": {"foo": 0.5}, "objective": "${ctx.foo}", "workflow": {}},
+        {
+            "target": "${callable:builtins:len}",
+            "objective": "${target}",
+            "workflow": {},
+        },
+        {"objective": ["${callable:builtins:len}"], "workflow": {}},
+        OmegaConf.structured(MissingObjectiveCfg),
+    ]
+    for cfg in cases:
+        for fn in (validate, lambda c: resolve_objective(c, {"a": 1, "foo": 0.5})):
+            with pytest.raises(DominoConfigError, match="objective") as exc_info:
+                fn(cfg)
+            assert "Workflow step" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("objective", "expected_msg"),
+    [
+        (
+            "ctx.missing",
+            "Config objective references missing context key 'ctx.missing'.",
+        ),
+        (
+            "ctx.metrics.missing",
+            "Config objective references missing context key 'ctx.metrics.missing'.",
+        ),
+        (
+            "ctx.scores.5",
+            "Config objective references missing context index 'ctx.scores.5'.",
+        ),
+        (
+            "ctx.obj.missing",
+            "Config objective references missing context attribute 'ctx.obj.missing'.",
+        ),
+        (
+            ["ctx.loss", "ctx.missing"],
+            "Config objective references missing context key 'ctx.missing'.",
+        ),
+    ],
+)
+def test_resolve_objective_reports_missing_ctx_targets_with_objective_message(
+    objective, expected_msg
+):
+    cfg = {"objective": objective, "workflow": {}}
+    ctx = {
+        "loss": 0.1,
+        "metrics": {"acc": 0.9},
+        "scores": [1.0, 2.0],
+        "obj": SimpleNamespace(present=1),
+    }
+
+    # validate() accepts valid syntax before runtime ctx keys exist.
+    assert validate(cfg) == []
+
+    with pytest.raises(DominoConfigError) as exc_info:
+        resolve_objective(cfg, ctx)
+    assert str(exc_info.value) == expected_msg
+    assert "Workflow step" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+def test_objective_allows_reserved_interpolations_in_unrelated_workflow(
+    use_dict_config,
+):
+    raw_cfg = {
+        "metric": "loss",
+        "objective": "ctx.${metric}",
+        "workflow": {
+            "step": {
+                "callable": "${callable:builtins:len}",
+                "kwargs": {"value": "${ctx.later}"},
+            }
+        },
+    }
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+    assert resolve_objective(cfg, {"loss": 1.5}) == 1.5
+    assert not _domino_resolver_names()
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+def test_resolve_objective_explicit_workflow_reference_parity(use_dict_config):
+    raw_cfg = {
+        "objective": "${workflow.target}",
+        "workflow": {"target": "ctx.loss"},
+    }
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+    assert resolve_objective(cfg, {"loss": 1}) == 1
+    assert not _domino_resolver_names()
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+@pytest.mark.parametrize("expr", ["${oc.select:${selector}}", "${${selector}}"])
+def test_resolve_objective_dynamic_static_keys_parity(use_dict_config, expr):
+    raw_cfg = {
+        "selector": "target",
+        "target": "ctx.loss",
+        "objective": expr,
+        "workflow": {},
+    }
+    cfg = OmegaConf.create(raw_cfg) if use_dict_config else raw_cfg
+    assert validate(cfg) == []
+    assert resolve_objective(cfg, {"loss": 1}) == 1
+    assert not _domino_resolver_names()
+
+
+def test_resolve_objective_sub_dictconfig_ignores_sibling_ctx_bracket_syntax():
+    root = OmegaConf.create(
+        {
+            "metric": "loss",
+            "job": {"objective": "ctx.${metric}", "workflow": {}},
+            "other": {"workflow": {"x": "${ctx.scores[0]}"}},
+        }
+    )
+    assert validate(root.job) == []
+    assert resolve_objective(root.job, {"loss": 1}) == 1
+    assert not _domino_resolver_names()
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+@pytest.mark.parametrize(
+    "returned_seq",
+    [["ctx.${metric}"], ("ctx.${metric}",), UserList(["ctx.${metric}"])],
+)
+def test_resolve_objective_resolver_sequence_treated_as_opaque_symmetrically(
+    use_dict_config, returned_seq
+):
+    OmegaConf.register_new_resolver(
+        "review_seq",
+        lambda: returned_seq,
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        raw_cfg = {"metric": "loss", "objective": "${review_seq:}", "workflow": {}}
+        cfg = (
+            OmegaConf.create(raw_cfg, flags={"allow_objects": True})
+            if use_dict_config
+            else raw_cfg
+        )
+        assert validate(cfg) == []
+        assert resolve_objective(cfg, {"loss": 1, "${metric}": 2}) == (2,)
+    finally:
+        OmegaConf.clear_resolver("review_seq")
+
+
+@pytest.mark.parametrize("use_dict_config", [False, True])
+@pytest.mark.parametrize("seq_cls", [UserList, _CustomSequence])
+@pytest.mark.parametrize("aliased", [False, True])
+def test_resolve_objective_stored_custom_sequences_symmetric_in_both_configs(
+    use_dict_config, seq_cls, aliased
+):
+    def _build(item: str) -> Any:
+        raw_cfg = (
+            {
+                "metric": "loss",
+                "targets": seq_cls([item]),
+                "objective": "${targets}",
+                "workflow": {},
+            }
+            if aliased
+            else {
+                "metric": "loss",
+                "objective": seq_cls([item]),
+                "workflow": {},
+            }
+        )
+        return (
+            OmegaConf.create(raw_cfg, flags={"allow_objects": True})
+            if use_dict_config
+            else raw_cfg
+        )
+
+    literal_cfg = _build("ctx.loss")
+    assert validate(literal_cfg) == []
+    assert resolve_objective(literal_cfg, {"loss": 1}) == (1,)
+
+    opaque_cfg = _build("ctx.${metric}")
+    assert validate(opaque_cfg) == []
+    assert resolve_objective(opaque_cfg, {"loss": 1, "${metric}": 2}) == (2,)
+
+
+def test_resolve_objective_missing_defaultdict_key_errors_without_mutating():
+    root_dd: defaultdict[str, int] = defaultdict(lambda: 2)
+    with pytest.raises(DominoConfigError) as root_exc:
+        resolve_objective({"objective": "ctx.loss", "workflow": {}}, root_dd)
+    assert (
+        str(root_exc.value)
+        == "Config objective references missing context key 'ctx.loss'."
+    )
+    assert "Workflow step" not in str(root_exc.value)
+    assert dict(root_dd) == {}
+
+    nested_dd: defaultdict[str, int] = defaultdict(lambda: 2)
+    with pytest.raises(DominoConfigError) as nested_exc:
+        resolve_objective(
+            {"objective": "ctx.scores.loss", "workflow": {}},
+            {"scores": nested_dd},
+        )
+    assert (
+        str(nested_exc.value)
+        == "Config objective references missing context key 'ctx.scores.loss'."
+    )
+    assert "Workflow step" not in str(nested_exc.value)
+    assert dict(nested_dd) == {}
+
+    present_dd: defaultdict[str, int] = defaultdict(lambda: 2, {"loss": 1})
+    assert resolve_objective({"objective": "ctx.loss", "workflow": {}}, present_dd) == 1
+    assert dict(present_dd) == {"loss": 1}
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_resolve_objective_dictconfig_ctx_evaluates_uncached_resolver_once(nested):
+    calls = 0
+
+    def probe_uncached() -> int:
+        nonlocal calls
+        calls += 1
+        return calls
+
+    resolver_name = "test_domino_obj_ctx_uncached"
+    OmegaConf.register_new_resolver(
+        resolver_name,
+        probe_uncached,
+        replace=True,
+        use_cache=False,
+    )
+    try:
+        if nested:
+            ctx = OmegaConf.create({"nested": {"value": f"${{{resolver_name}:}}"}})
+            cfg = {"objective": "ctx.nested.value", "workflow": {}}
+        else:
+            ctx = OmegaConf.create({"value": f"${{{resolver_name}:}}"})
+            cfg = {"objective": "ctx.value", "workflow": {}}
+
+        assert resolve_objective(cfg, ctx) == 1
+        assert calls == 1
+    finally:
+        OmegaConf.clear_resolver(resolver_name)
+
+
+@pytest.mark.parametrize(
+    ("objective", "ctx_data", "expected_pattern", "exact"),
+    [
+        (
+            "ctx.missing",
+            {},
+            "Config objective references missing context key 'ctx.missing'.",
+            True,
+        ),
+        (
+            "ctx.loss",
+            {"loss": "???"},
+            "Config objective references missing context key 'ctx.loss'.",
+            True,
+        ),
+        (
+            "ctx.loss",
+            {"loss": "${no_such}"},
+            r"Config objective failed to resolve context key 'ctx\.loss'",
+            False,
+        ),
+        (
+            "ctx.loss",
+            {"raw": "???", "loss": "${raw}"},
+            r"Config objective failed to resolve context key 'ctx\.loss'",
+            False,
+        ),
+        (
+            "ctx.scores.0",
+            {"scores": ["???"]},
+            "Config objective references missing context index 'ctx.scores.0'.",
+            True,
+        ),
+        (
+            "ctx.scores.-2",
+            {"scores": [0.25]},
+            "Config objective references missing context index 'ctx.scores.-2'.",
+            True,
+        ),
+        (
+            "ctx.scores.foo",
+            {"scores": [0.25]},
+            "Config objective references missing context attribute 'ctx.scores.foo'.",
+            True,
+        ),
+        (
+            "ctx.scores.0",
+            {"scores": ["${no_such}"]},
+            r"Config objective failed to resolve context index 'ctx\.scores\.0'",
+            False,
+        ),
+    ],
+)
+def test_resolve_objective_dictconfig_and_listconfig_ctx_errors(
+    objective, ctx_data, expected_pattern, exact
+):
+    cfg = {"objective": objective, "workflow": {}}
+    ctx = OmegaConf.create(ctx_data)
+
+    with pytest.raises(DominoConfigError) as exc_info:
+        resolve_objective(cfg, ctx)
+    if exact:
+        assert str(exc_info.value) == expected_pattern
+    else:
+        assert re.search(expected_pattern, str(exc_info.value))
+    assert "Workflow step" not in str(exc_info.value)
+
+
+def test_resolve_objective_listconfig_negative_index_returns_value():
+    cfg = {"objective": "ctx.scores.-1", "workflow": {}}
+    ctx = {"scores": OmegaConf.create([0.25])}
+    assert resolve_objective(cfg, ctx) == 0.25
+
+
+def test_workflow_listconfig_index_diagnostics_match_baseline(tmp_path, monkeypatch):
+    steps = tmp_path / "lc_steps.py"
+    steps.write_text(
+        textwrap.dedent(
+            """
+            from omegaconf import OmegaConf
+
+            def make_scores():
+                return OmegaConf.create([0.1, 0.2])
+
+            def echo(value):
+                return value
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    ok_cfg = {
+        "workflow": {
+            "scores": {"callable": f"{steps.name}:make_scores", "return_key": "scores"},
+            "first": {
+                "callable": f"{steps.name}:echo",
+                "kwargs": {"value": "${ctx.scores.0}"},
+                "return_key": "first",
+            },
+            "last": {
+                "callable": f"{steps.name}:echo",
+                "kwargs": {"value": "${ctx.scores.-1}"},
+                "return_key": "last",
+            },
+        }
+    }
+    ctx = run(ok_cfg)
+    assert ctx["first"] == 0.1
+    assert ctx["last"] == 0.2
+
+    oob_cfg = {
+        "workflow": {
+            "scores": {"callable": f"{steps.name}:make_scores", "return_key": "scores"},
+            "oob": {
+                "callable": f"{steps.name}:echo",
+                "kwargs": {"value": "${ctx.scores.2}"},
+                "return_key": "oob",
+            },
+        }
+    }
+    with pytest.raises(
+        DominoConfigError,
+        match=r"ConfigIndexError raised while resolving interpolation: list index out of range",
+    ) as exc_info:
+        run(oob_cfg)
+    assert "references missing context index" not in str(exc_info.value)

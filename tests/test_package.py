@@ -6,7 +6,7 @@ from domino.exceptions import (
     DominoLoadError,
 )
 from domino.loader import resolve_callable
-from domino.runner import run, validate
+from domino.runner import resolve_objective, run, validate
 
 
 def test_package_exports_public_api():
@@ -16,6 +16,7 @@ def test_package_exports_public_api():
         "DominoExecutionError",
         "DominoLoadError",
         "resolve_callable",
+        "resolve_objective",
         "run",
         "validate",
     ]
@@ -24,6 +25,7 @@ def test_package_exports_public_api():
     assert domino.run is run
     assert domino.validate is validate
     assert domino.resolve_callable is resolve_callable
+    assert domino.resolve_objective is resolve_objective
     assert domino.DominoError is DominoError
     assert domino.DominoConfigError is DominoConfigError
     assert domino.DominoLoadError is DominoLoadError

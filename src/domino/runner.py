@@ -11,7 +11,11 @@ from dataclasses import dataclass
 from typing import Any, NoReturn
 
 from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict, read_write
-from omegaconf.errors import OmegaConfBaseException, ValidationError
+from omegaconf.errors import (
+    MissingMandatoryValue,
+    OmegaConfBaseException,
+    ValidationError,
+)
 
 from domino.context import (
     _store_validated_result,
@@ -30,6 +34,8 @@ logger = logging.getLogger(__name__)
 _CTX_INTERPOLATION_PATTERN = re.compile(r"(?<!\\)((?:\\\\)*)\$\{ctx\.([^}:]*)\}")
 _CALLABLE_INTERPOLATION_PATTERN = re.compile(r"(?<!\\)((?:\\\\)*)\$\{callable:")
 _ALLOWED_STEP_KEYS: frozenset[str] = frozenset({"callable", "kwargs", "return_key"})
+_OBJECTIVE_SUBJECT = "Config objective"
+_DISALLOWED_OBJECTIVE_SEQUENCES = (str, bytes, bytearray, memoryview)
 
 
 class _CtxPlaceholder(str):
@@ -45,6 +51,12 @@ class _StepSpec:
     callable_spec: str
     kwargs: dict[str, Any]
     return_key: str | tuple[str, ...] | None
+
+
+@dataclass(frozen=True)
+class _ObjectiveSpec:
+    is_sequence: bool
+    paths: tuple[tuple[str, ...], ...]
 
 
 def run(cfg: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
@@ -136,6 +148,7 @@ def run(cfg: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
 
 def validate(cfg: DictConfig | Mapping[str, Any]) -> list[str]:
     config = _to_container(cfg)
+    _parse_objective_spec(cfg, isolate_dictconfig_cache=True)
     ctx: dict[str, Any] = {}
     step_state: dict[str, Any] = {"step_name": None}
 
@@ -184,6 +197,25 @@ def validate(cfg: DictConfig | Mapping[str, Any]) -> list[str]:
         return validated_steps
 
 
+def resolve_objective(
+    cfg: DictConfig | Mapping[str, Any],
+    ctx: Mapping[str, Any],
+) -> Any:
+    if not _is_valid_mapping(cfg):
+        raise DominoConfigError("Config must be a mapping.")
+    if not _is_valid_mapping(ctx):
+        raise DominoConfigError(
+            "Config objective resolution requires ctx to be a mapping."
+        )
+
+    spec = _parse_objective_spec(cfg, isolate_dictconfig_cache=False)
+    if spec is None:
+        return None
+    if not spec.is_sequence:
+        return _select_objective_value(ctx, spec.paths[0])
+    return tuple(_select_objective_value(ctx, parts) for parts in spec.paths)
+
+
 def _extract_scoped_load_error(
     exc: BaseException,
     scoped_load_errors: Sequence[DominoLoadError],
@@ -220,11 +252,11 @@ def _raise_omegaconf_error(
     raise DominoConfigError(message) from exc
 
 
-def _validate_ctx_path_syntax(path: str, step_name: Any) -> list[str]:
-    parts = path.split(".")
+def _validate_ctx_path_syntax(path: str, label: str) -> tuple[str, ...]:
+    parts = tuple(path.split("."))
     if not path or any(not part for part in parts):
         raise DominoConfigError(
-            f"Workflow step '{step_name}' references invalid context path 'ctx.{path}'."
+            f"{label} references invalid context path 'ctx.{path}'."
         )
     return parts
 
@@ -312,7 +344,7 @@ def _scoped_resolvers(
             )
 
         if validate_only:
-            _validate_ctx_path_syntax(path, step_name)
+            _validate_ctx_path_syntax(path, f"Workflow step '{step_name}'")
             return placeholder
         return _select_ctx_value(ctx, path, step_name)
 
@@ -1284,7 +1316,7 @@ def _select_ctx_value(
     path: str,
     step_name: Any,
 ) -> Any:
-    parts = _validate_ctx_path_syntax(path, step_name)
+    parts = _validate_ctx_path_syntax(path, f"Workflow step '{step_name}'")
 
     root_name = parts[0]
     if root_name not in ctx:
@@ -1326,6 +1358,181 @@ def _select_ctx_value(
         resolved_path.append(part)
 
     return value
+
+
+def _select_objective_value(
+    ctx: Mapping[str, Any],
+    parts: tuple[str, ...],
+) -> Any:
+    def _missing(kind: str, path: str) -> DominoConfigError:
+        return DominoConfigError(
+            f"{_OBJECTIVE_SUBJECT} references missing context {kind} 'ctx.{path}'."
+        )
+
+    current: Any = ctx
+    resolved_path: list[str] = []
+    for part in parts:
+        resolved_path.append(part)
+        candidate = ".".join(resolved_path)
+        if isinstance(current, DictConfig):
+            if part not in current.keys():
+                raise _missing("key", candidate)
+            try:
+                current = current[part]
+            except MissingMandatoryValue as exc:
+                raise _missing("key", candidate) from exc
+            except OmegaConfBaseException as exc:
+                raise DominoConfigError(
+                    f"{_OBJECTIVE_SUBJECT} failed to resolve context key "
+                    f"'ctx.{candidate}': {exc}"
+                ) from exc
+        elif isinstance(current, Mapping):
+            if part not in current:
+                raise _missing("key", candidate)
+            current = current[part]
+        elif isinstance(current, ListConfig):
+            try:
+                current = (
+                    current[int(part)] if part.isdecimal() else getattr(current, part)
+                )
+            except (IndexError, MissingMandatoryValue) as exc:
+                raise _missing("index", candidate) from exc
+            except AttributeError as exc:
+                raise _missing("attribute", candidate) from exc
+            except OmegaConfBaseException as exc:
+                raise DominoConfigError(
+                    f"{_OBJECTIVE_SUBJECT} failed to resolve context index "
+                    f"'ctx.{candidate}': {exc}"
+                ) from exc
+        elif isinstance(current, (list, tuple)) and part.isdecimal():
+            try:
+                current = current[int(part)]
+            except IndexError as exc:
+                raise _missing("index", candidate) from exc
+        else:
+            try:
+                current = getattr(current, part)
+            except AttributeError as exc:
+                raise _missing("attribute", candidate) from exc
+    return current
+
+
+def _is_valid_mapping(value: Any) -> bool:
+    return isinstance(value, Mapping) and not (
+        isinstance(value, DictConfig)
+        and (value._is_none() or value._is_missing() or value._is_interpolation())
+    )
+
+
+def _sequence_needs_oc(seq: Sequence[Any]) -> bool:
+    if isinstance(seq, ListConfig):
+        items: Any = (seq._get_node(i, validate_access=False) for i in range(len(seq)))
+        return any(
+            c is not None and (c._is_interpolation() or c._is_missing()) for c in items
+        )
+    return any(
+        _is_omegaconf_string(x)
+        or (OmegaConf.is_config(x) and (x._is_interpolation() or x._is_missing()))
+        for x in seq
+    )
+
+
+def _resolve_raw_objective(
+    cfg: DictConfig | Mapping[str, Any],
+    *,
+    isolate_dictconfig_cache: bool,
+) -> Any:
+    if isinstance(cfg, DictConfig):
+        if "objective" not in cfg.keys():
+            return None
+        raw: Any = cfg._get_node("objective", validate_access=False)
+    elif "objective" in cfg:
+        raw = cfg["objective"]
+    else:
+        return None
+
+    if raw is None:
+        return None
+    if isinstance(cfg, DictConfig) or isinstance(raw, (DictConfig, ListConfig)):
+        if raw._is_none():
+            return None
+        if raw._is_missing():
+            raise DominoConfigError("Config objective cannot be missing ('???').")
+        if not raw._is_interpolation():
+            if isinstance(raw, DictConfig):
+                return raw
+            if isinstance(raw, ListConfig):
+                if not _sequence_needs_oc(raw):
+                    return OmegaConf.to_container(raw, resolve=False)
+            else:
+                return raw._value()
+    elif isinstance(raw, str):
+        if raw == "???":
+            raise DominoConfigError("Config objective cannot be missing ('???').")
+        if not _is_omegaconf_string(raw):
+            return raw
+    elif isinstance(raw, (list, tuple)):
+        if not _sequence_needs_oc(raw):
+            return raw
+    else:
+        return raw
+
+    try:
+        if isinstance(cfg, DictConfig):
+            if isolate_dictconfig_cache:
+                oc_root, cfg_path = _find_oc_root_and_path(cfg)
+                working_cfg: Any = _walk_oc_path(_clone_oc_root(oc_root), cfg_path)
+            else:
+                working_cfg = cfg
+        else:
+            working_cfg = OmegaConf.create(dict(cfg), flags={"allow_objects": True})
+        resolved = working_cfg["objective"]
+        if isinstance(resolved, ListConfig):
+            return OmegaConf.to_container(resolved, resolve=True, throw_on_missing=True)
+    except OmegaConfBaseException as exc:
+        raise DominoConfigError(
+            f"{_OBJECTIVE_SUBJECT} failed to resolve: {exc}"
+        ) from exc
+    return resolved
+
+
+def _parse_objective_spec(
+    cfg: DictConfig | Mapping[str, Any],
+    *,
+    isolate_dictconfig_cache: bool,
+) -> _ObjectiveSpec | None:
+    def _parse_path(raw_spec: str) -> tuple[str, ...]:
+        if not raw_spec.startswith("ctx."):
+            raise DominoConfigError(
+                f"Config objective reference '{raw_spec}' must start with 'ctx.'."
+            )
+        return _validate_ctx_path_syntax(raw_spec[len("ctx.") :], _OBJECTIVE_SUBJECT)
+
+    resolved = _resolve_raw_objective(
+        cfg, isolate_dictconfig_cache=isolate_dictconfig_cache
+    )
+    if resolved is None:
+        return None
+    if isinstance(resolved, str):
+        return _ObjectiveSpec(is_sequence=False, paths=(_parse_path(resolved),))
+    if isinstance(resolved, Sequence) and not isinstance(
+        resolved, _DISALLOWED_OBJECTIVE_SEQUENCES
+    ):
+        if len(resolved) == 0:
+            raise DominoConfigError("Config objective sequence must be non-empty.")
+        paths: list[tuple[str, ...]] = []
+        for index, item in enumerate(resolved):
+            if not isinstance(item, str):
+                raise DominoConfigError(
+                    f"Config objective item at index {index} must be a "
+                    "'ctx.<path>' string."
+                )
+            paths.append(_parse_path(item))
+        return _ObjectiveSpec(is_sequence=True, paths=tuple(paths))
+    raise DominoConfigError(
+        "Config objective must be a 'ctx.<path>' string or a non-empty sequence "
+        "of 'ctx.<path>' strings, or None."
+    )
 
 
 def _to_container(cfg: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
