@@ -48,6 +48,8 @@ _VALUE_LONG_OPTIONS: frozenset[str] = frozenset(
     }
 )
 _VALUE_SHORT_OPTIONS: frozenset[str] = frozenset({"-cp", "-cn", "-cd", "-c", "-p"})
+_MULTI_CHAR_SHORT_OPTIONS: frozenset[str] = frozenset({"-cp", "-cn", "-cd", "-sc"})
+_SINGLE_CHAR_SHORT_OPTIONS: frozenset[str] = frozenset({"h", "c", "p", "r", "m", "i"})
 _INSPECTION_LONG_OPTIONS: frozenset[str] = frozenset(
     {
         "--help",
@@ -99,11 +101,20 @@ def _match_hydra_long_option(flag: str) -> str | None:
 
 
 def _is_hydra_option_token(token: str) -> bool:
-    return (
-        token.startswith("-")
-        and token != "-"
-        and _NEGATIVE_NUMBER_RE.match(token) is None
-    )
+    if (
+        not token.startswith("-")
+        or token == "-"
+        or _NEGATIVE_NUMBER_RE.match(token) is not None
+    ):
+        return False
+    if " " not in token:
+        return True
+    flag = token.partition("=")[0]
+    if token.startswith("--"):
+        return len(flag) > 2 and any(
+            opt.startswith(flag) for opt in _HYDRA_LONG_OPTIONS
+        )
+    return flag in _MULTI_CHAR_SHORT_OPTIONS or token[1] in _SINGLE_CHAR_SHORT_OPTIONS
 
 
 def _normalize_config_path(value: str) -> str:
@@ -361,10 +372,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             resolver_name = f"_domino_dry_run_dir_{uuid.uuid4().hex}"
 
             def _resolve_dry_run_dir(kind: str) -> str:
-                if kind not in {"run", "multirun"}:
-                    raise DominoConfigError(
-                        f"Unsupported dry-run directory kind: {kind!r}."
-                    )
                 return str(Path(tmp_dir) / kind)
 
             OmegaConf.register_new_resolver(

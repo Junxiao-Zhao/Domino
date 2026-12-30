@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import pickle
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -145,8 +146,11 @@ def test_python_m_domino_accepts_hydra_config_flag_variants(tmp_path, config_arg
     assert "hello Ada" in completed.stdout
 
 
-@pytest.mark.parametrize("dir_name", ["-1", "-"])
-def test_python_m_domino_accepts_leading_dash_relative_config_path(tmp_path, dir_name):
+@pytest.mark.parametrize("flag", ["-cp", "--config-path", "--config-p"])
+@pytest.mark.parametrize("dir_name", ["-1", "-", "-work conf", "--custom dir"])
+def test_python_m_domino_accepts_leading_dash_relative_config_path(
+    tmp_path, flag, dir_name
+):
     conf_dir = tmp_path / dir_name
     conf_dir.mkdir()
     (conf_dir / "config.yaml").write_text("ctx: {}\nworkflow: {}\n", encoding="utf-8")
@@ -154,7 +158,7 @@ def test_python_m_domino_accepts_leading_dash_relative_config_path(tmp_path, dir
     completed = _run_cli(
         tmp_path,
         "--dry-run",
-        config_args=("-cp", dir_name, "-cn", "config"),
+        config_args=(flag, dir_name, "-cn", "config"),
     )
 
     assert completed.returncode == 0, completed.stderr
@@ -244,9 +248,11 @@ def test_python_m_domino_passes_hydra_overrides(tmp_path):
 
 
 def test_python_m_domino_runs_example_config(tmp_path):
+    work_dir = tmp_path / "work"
+    shutil.copytree(REPO_ROOT / "examples", work_dir / "examples")
     run_dir = tmp_path / "example_run"
     completed = _run_cli(
-        REPO_ROOT,
+        work_dir,
         f"hydra.run.dir={run_dir}",
         config_args=("--config-path", "examples/conf", "--config-name", "config"),
     )
@@ -255,8 +261,8 @@ def test_python_m_domino_runs_example_config(tmp_path):
     assert "work_dir: /tmp/domino" in completed.stdout
     assert "workflow:" in completed.stdout
     assert (run_dir / "cli.log").exists()
-    assert not (REPO_ROOT / "outputs").exists()
-    assert not (REPO_ROOT / "multirun").exists()
+    assert not (work_dir / "outputs").exists()
+    assert not (work_dir / "multirun").exists()
 
 
 def test_python_m_domino_multirun_isolates_outputs_with_chdir_false(tmp_path):
@@ -610,6 +616,7 @@ def test_python_m_domino_dry_run_cleans_unusual_tmpdir(tmp_path, extra_args, bro
 
     assert list(weird_parent.iterdir()) == []
     assert list(weird_parent.parent.iterdir()) == [weird_parent]
+    assert list(outer.iterdir()) == [weird_parent.parent]
     assert not (work_dir / "outputs").exists()
     assert not (work_dir / "multirun").exists()
 
