@@ -8,7 +8,6 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from enum import Enum
 from typing import Any, NoReturn
 
 from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict, read_write
@@ -37,8 +36,6 @@ _CALLABLE_INTERPOLATION_PATTERN = re.compile(r"(?<!\\)((?:\\\\)*)\$\{callable:")
 _ALLOWED_STEP_KEYS: frozenset[str] = frozenset({"callable", "kwargs", "return_key"})
 _OBJECTIVE_SUBJECT = "Config objective"
 _DISALLOWED_OBJECTIVE_SEQUENCES = (str, bytes, bytearray, memoryview)
-_OMEGACONF_KEY_TYPES = (str, bool, int, float, Enum, bytes)
-_INTERP_TOKEN_SPLIT = re.compile(r"[.\[\]:,{}$'\"\\]+")
 
 
 class _CtxPlaceholder(str):
@@ -204,11 +201,9 @@ def resolve_objective(
     cfg: DictConfig | Mapping[str, Any],
     ctx: Mapping[str, Any],
 ) -> Any:
-    _ensure_config_mapping(cfg)
-    if not isinstance(ctx, Mapping) or (
-        isinstance(ctx, DictConfig)
-        and (ctx._is_none() or ctx._is_missing() or ctx._is_interpolation())
-    ):
+    if not _is_valid_mapping(cfg):
+        raise DominoConfigError("Config must be a mapping.")
+    if not _is_valid_mapping(ctx):
         raise DominoConfigError(
             "Config objective resolution requires ctx to be a mapping."
         )
@@ -543,7 +538,7 @@ def _resolve_plain_oc_node(
     )
 
 
-def _find_oc_root_and_path(node: Any) -> tuple[Any, list[Any]]:
+def _find_oc_root_and_path(node: DictConfig | ListConfig) -> tuple[Any, list[Any]]:
     parts: list[Any] = []
     cur: Any = node
     while cur._parent is not None:
@@ -1377,7 +1372,8 @@ def _select_objective_value(
     current: Any = ctx
     resolved_path: list[str] = []
     for part in parts:
-        candidate = ".".join([*resolved_path, part])
+        resolved_path.append(part)
+        candidate = ".".join(resolved_path)
         if isinstance(current, DictConfig):
             if part not in current.keys():
                 raise _missing("key", candidate)
@@ -1391,10 +1387,9 @@ def _select_objective_value(
                     f"'ctx.{candidate}': {exc}"
                 ) from exc
         elif isinstance(current, Mapping):
-            try:
-                current = current[part]
-            except KeyError as exc:
-                raise _missing("key", candidate) from exc
+            if part not in current:
+                raise _missing("key", candidate)
+            current = current[part]
         elif isinstance(current, ListConfig):
             try:
                 current = (
@@ -1419,193 +1414,46 @@ def _select_objective_value(
                 current = getattr(current, part)
             except AttributeError as exc:
                 raise _missing("attribute", candidate) from exc
-        resolved_path.append(part)
     return current
 
 
-def _ensure_config_mapping(cfg: DictConfig | Mapping[str, Any]) -> None:
-    if isinstance(cfg, DictConfig):
-        if cfg._is_none() or cfg._is_missing() or cfg._is_interpolation():
-            raise DominoConfigError("Config must be a mapping.")
-    elif not isinstance(cfg, Mapping):
-        raise DominoConfigError("Config must be a mapping.")
-
-
-@contextmanager
-def _scoped_objective_reject_resolvers() -> Iterator[
-    tuple[str, str, list[DominoConfigError]]
-]:
-    reject_errors: list[DominoConfigError] = []
-    scope_id = id(reject_errors)
-    ctx_name = f"_domino_ctx_obj_{scope_id}"
-    callable_name = f"_domino_callable_obj_{scope_id}"
-
-    def _make_rejector(prefix: str) -> Callable[..., NoReturn]:
-        def _reject(*args: Any) -> NoReturn:
-            raw = ",".join(str(arg) for arg in args)
-            err = DominoConfigError(
-                f"{_OBJECTIVE_SUBJECT} cannot use runtime interpolation "
-                f"'${{{prefix}{raw}}}'."
-            )
-            reject_errors.append(err)
-            raise err
-
-        return _reject
-
-    registered: list[str] = []
-    try:
-        for name, prefix in ((ctx_name, "ctx."), (callable_name, "callable:")):
-            OmegaConf.register_new_resolver(
-                name, _make_rejector(prefix), replace=False, use_cache=False
-            )
-            registered.append(name)
-        yield (ctx_name, callable_name, reject_errors)
-    finally:
-        for name in registered:
-            OmegaConf.clear_resolver(name)
-
-
-def _raise_objective_oc_error(
-    exc: OmegaConfBaseException,
-    reject_errors: Sequence[DominoConfigError],
-) -> NoReturn:
-    if reject_errors:
-        raise reject_errors[0] from exc
-    raise DominoConfigError(f"{_OBJECTIVE_SUBJECT} failed to resolve: {exc}") from exc
-
-
-def _is_objective_sequence(value: Any) -> bool:
-    return isinstance(value, Sequence) and not isinstance(
-        value, _DISALLOWED_OBJECTIVE_SEQUENCES
+def _is_valid_mapping(value: Any) -> bool:
+    return isinstance(value, Mapping) and not (
+        isinstance(value, DictConfig)
+        and (value._is_none() or value._is_missing() or value._is_interpolation())
     )
 
 
 def _sequence_needs_oc(seq: Sequence[Any]) -> bool:
     if isinstance(seq, ListConfig):
+        items: Any = (seq._get_node(i, validate_access=False) for i in range(len(seq)))
         return any(
-            child is not None and (child._is_interpolation() or child._is_missing())
-            for child in (
-                seq._get_node(index, validate_access=False) for index in range(len(seq))
-            )
+            c is not None and (c._is_interpolation() or c._is_missing()) for c in items
         )
     return any(
-        _is_omegaconf_string(item)
-        or (
-            OmegaConf.is_config(item)
-            and (item._is_interpolation() or item._is_missing())
-        )
-        for item in seq
+        _is_omegaconf_string(x)
+        or (OmegaConf.is_config(x) and (x._is_interpolation() or x._is_missing()))
+        for x in seq
     )
 
 
-def _extract_interpolation_tokens(text: str) -> Iterator[str]:
-    idx, length = 0, len(text)
-    while (start := text.find("${", idx)) != -1:
-        pos = start - 1
-        while pos >= 0 and text[pos] == "\\":
-            pos -= 1
-        if (start - 1 - pos) % 2 == 1:
-            idx = start + 2
-            continue
-        depth, cursor = 1, start + 2
-        while cursor < length and depth > 0:
-            ch = text[cursor]
-            if ch == "\\" and cursor + 1 < length:
-                cursor += 2
-                continue
-            depth += (ch == "{") - (ch == "}")
-            cursor += 1
-        if depth != 0:
-            idx = start + 2
-            continue
-        for chunk in _INTERP_TOKEN_SPLIT.split(text[start + 2 : cursor - 1]):
-            if token := chunk.strip():
-                yield token
-                for sub in token.split():
-                    if sub != token:
-                        yield sub
-        idx = cursor
-
-
-def _collect_referenced_tokens(value: Any, tokens: set[str]) -> None:
-    if isinstance(value, str):
-        if "${" in value:
-            tokens.update(_extract_interpolation_tokens(value))
-    elif isinstance(value, (DictConfig, ListConfig)):
-        if value._is_none() or value._is_missing():
-            return
-        if value._is_interpolation():
-            _collect_referenced_tokens(value._value(), tokens)
-            return
-        keys: Any = value.keys() if isinstance(value, DictConfig) else range(len(value))
-        for key in keys:
-            child = value._get_node(key, validate_access=False)
-            if child is not None and not child._is_none() and not child._is_missing():
-                _collect_referenced_tokens(
-                    child
-                    if isinstance(child, (DictConfig, ListConfig))
-                    else child._value(),
-                    tokens,
-                )
-    elif isinstance(value, Mapping):
-        for item in value.values():
-            _collect_referenced_tokens(item, tokens)
-    elif _is_objective_sequence(value):
-        for item in value:
-            _collect_referenced_tokens(item, tokens)
-
-
-def _normalize_plain_objective_value(
-    value: Any,
-    ctx_resolver_name: str,
-    callable_resolver_name: str,
+def _resolve_raw_objective(
+    cfg: DictConfig | Mapping[str, Any],
+    *,
+    isolate_dictconfig_cache: bool,
 ) -> Any:
-    if isinstance(value, str):
-        return _rewrite_string(
-            value,
-            ctx_resolver_name=ctx_resolver_name,
-            callable_resolver_name=callable_resolver_name,
-        )
-    if isinstance(value, (DictConfig, ListConfig)):
-        return _rewrite_interpolations(
-            value,
-            ctx_resolver_name=ctx_resolver_name,
-            callable_resolver_name=callable_resolver_name,
-            preserve_non_dict_mappings=False,
-        )
-    if isinstance(value, Mapping):
-        if not isinstance(value, dict) and any(
-            not isinstance(key, _OMEGACONF_KEY_TYPES) for key in value.keys()
-        ):
-            return value
-        return {
-            key: _normalize_plain_objective_value(
-                item, ctx_resolver_name, callable_resolver_name
-            )
-            for key, item in value.items()
-        }
-    if _is_objective_sequence(value):
-        return [
-            _normalize_plain_objective_value(
-                item, ctx_resolver_name, callable_resolver_name
-            )
-            for item in value
-        ]
-    return value
-
-
-def _resolve_plain_mapping_objective(cfg: Mapping[str, Any]) -> Any:
-    if "objective" not in cfg:
+    if isinstance(cfg, DictConfig):
+        if "objective" not in cfg.keys():
+            return None
+        raw: Any = cfg._get_node("objective", validate_access=False)
+    elif "objective" in cfg:
+        raw = cfg["objective"]
+    else:
         return None
-    raw = cfg["objective"]
+
     if raw is None:
         return None
-    if isinstance(raw, str):
-        if raw == "???":
-            raise DominoConfigError("Config objective cannot be missing ('???').")
-        if not _is_omegaconf_string(raw):
-            return raw
-    elif isinstance(raw, (DictConfig, ListConfig)):
+    if isinstance(cfg, DictConfig) or isinstance(raw, (DictConfig, ListConfig)):
         if raw._is_none():
             return None
         if raw._is_missing():
@@ -1613,209 +1461,39 @@ def _resolve_plain_mapping_objective(cfg: Mapping[str, Any]) -> Any:
         if not raw._is_interpolation():
             if isinstance(raw, DictConfig):
                 return raw
-            if not _sequence_needs_oc(raw):
-                return OmegaConf.to_container(raw, resolve=False)
-    elif _is_objective_sequence(raw):
+            if isinstance(raw, ListConfig):
+                if not _sequence_needs_oc(raw):
+                    return OmegaConf.to_container(raw, resolve=False)
+            else:
+                return raw._value()
+    elif isinstance(raw, str):
+        if raw == "???":
+            raise DominoConfigError("Config objective cannot be missing ('???').")
+        if not _is_omegaconf_string(raw):
+            return raw
+    elif isinstance(raw, (list, tuple)):
         if not _sequence_needs_oc(raw):
-            return list(raw)
+            return raw
     else:
         return raw
 
-    with _scoped_objective_reject_resolvers() as (
-        ctx_name,
-        callable_name,
-        reject_errors,
-    ):
-        norm_obj = _normalize_plain_objective_value(raw, ctx_name, callable_name)
-        oc_input: dict[Any, Any] = {"objective": norm_obj}
-        frontier: list[Any] = [norm_obj]
-        while frontier:
-            tokens: set[str] = set()
-            for item in frontier:
-                _collect_referenced_tokens(item, tokens)
-            frontier = []
-            for token in tokens:
-                if token not in oc_input and token in cfg:
-                    norm_dep = _normalize_plain_objective_value(
-                        cfg[token], ctx_name, callable_name
-                    )
-                    oc_input[token] = norm_dep
-                    frontier.append(norm_dep)
-
-        try:
-            oc = OmegaConf.create(oc_input, flags={"allow_objects": True})
-            resolved = oc["objective"]
-            if isinstance(resolved, ListConfig):
-                resolved = OmegaConf.to_container(
-                    resolved, resolve=True, throw_on_missing=True
-                )
-        except OmegaConfBaseException as exc:
-            _raise_objective_oc_error(exc, reject_errors)
-        if reject_errors:
-            raise reject_errors[0]
-        return resolved
-
-
-def _resolve_dictconfig_sequence_in_scope(
-    *,
-    working_root: Any,
-    cfg_path: list[Any],
-    target_node: Any,
-    raw_seq: Sequence[Any],
-    already_cloned: bool,
-    ctx_resolver_name: str,
-    callable_resolver_name: str,
-) -> Any:
-    target_path = [*cfg_path, "objective"]
-    if isinstance(target_node._parent, (DictConfig, ListConfig)):
-        deref_root, deref_path = _find_oc_root_and_path(target_node)
-        if deref_root is working_root and deref_path:
-            target_path = deref_path
-
-    if not already_cloned:
-        working_root = _clone_oc_root(working_root)
-
-    rewritten_items = [
-        _rewrite_interpolations(
-            item,
-            ctx_resolver_name=ctx_resolver_name,
-            callable_resolver_name=callable_resolver_name,
-            preserve_non_dict_mappings=False,
-        )
-        for item in raw_seq
-    ]
-    target_parent = _walk_oc_path(working_root, target_path[:-1])
-    target_key = target_path[-1]
-    node_to_replace = target_parent._get_node(target_key, validate_access=False)
-    with (
-        read_write(target_parent),
-        open_dict(target_parent),
-        read_write(node_to_replace),
-    ):
-        target_parent[target_key] = rewritten_items
-    return OmegaConf.to_container(
-        target_parent[target_key], resolve=True, throw_on_missing=True
-    )
-
-
-def _resolve_dictconfig_objective(
-    cfg: DictConfig,
-    *,
-    isolate_dictconfig_cache: bool,
-) -> Any:
-    if "objective" not in cfg.keys():
-        return None
-    raw_node = cfg._get_node("objective", validate_access=False)
-    if raw_node is None or raw_node._is_none():
-        return None
-    if raw_node._is_missing():
-        raise DominoConfigError("Config objective cannot be missing ('???').")
-    if not raw_node._is_interpolation():
-        if isinstance(raw_node, DictConfig):
-            return raw_node
-        if isinstance(raw_node, ListConfig):
-            if not _sequence_needs_oc(raw_node):
-                return OmegaConf.to_container(raw_node, resolve=False)
-        else:
-            raw_val = raw_node._value()
-            if not (_is_objective_sequence(raw_val) and _sequence_needs_oc(raw_val)):
-                return raw_val
-
-    oc_root, cfg_path = _find_oc_root_and_path(cfg)
-    has_reserved = _contains_oc_interpolation(
-        oc_root, include_ctx=True, include_callable=True
-    )
-    with _scoped_objective_reject_resolvers() as (
-        ctx_name,
-        callable_name,
-        reject_errors,
-    ):
-        cloned = isolate_dictconfig_cache or has_reserved
-        if cloned:
-            working_root = _clone_oc_root(oc_root)
-            if has_reserved:
-                _rewrite_oc_interpolations_inplace(
-                    working_root,
-                    ctx_resolver_name=ctx_name,
-                    callable_resolver_name=callable_name,
-                )
-            working_cfg = _walk_oc_path(working_root, cfg_path)
-        else:
-            working_root, working_cfg = oc_root, cfg
-
-        working_node = working_cfg._get_node("objective", validate_access=False)
-        target_node = working_node
-        try:
-            if working_node._is_interpolation():
-                deref = working_node._dereference_node()
-                if deref is None or deref._is_none():
-                    resolved: Any = None
-                elif isinstance(deref, ListConfig):
-                    resolved = OmegaConf.to_container(
-                        deref, resolve=True, throw_on_missing=True
-                    )
-                elif isinstance(deref, DictConfig):
-                    resolved = deref
-                else:
-                    target_node, resolved = deref, deref._value()
-            elif isinstance(working_node, ListConfig):
-                resolved = OmegaConf.to_container(
-                    working_node, resolve=True, throw_on_missing=True
-                )
+    try:
+        if isinstance(cfg, DictConfig):
+            if isolate_dictconfig_cache:
+                oc_root, cfg_path = _find_oc_root_and_path(cfg)
+                working_cfg: Any = _walk_oc_path(_clone_oc_root(oc_root), cfg_path)
             else:
-                resolved = working_node._value()
-
-            if (
-                not isinstance(resolved, ListConfig)
-                and _is_objective_sequence(resolved)
-                and _sequence_needs_oc(resolved)
-            ):
-                resolved = _resolve_dictconfig_sequence_in_scope(
-                    working_root=working_root,
-                    cfg_path=cfg_path,
-                    target_node=target_node,
-                    raw_seq=resolved,
-                    already_cloned=cloned,
-                    ctx_resolver_name=ctx_name,
-                    callable_resolver_name=callable_name,
-                )
-        except OmegaConfBaseException as exc:
-            _raise_objective_oc_error(exc, reject_errors)
-        if reject_errors:
-            raise reject_errors[0]
-        return resolved
-
-
-def _parse_objective_path(raw_spec: str) -> tuple[str, ...]:
-    if not raw_spec.startswith("ctx."):
+                working_cfg = cfg
+        else:
+            working_cfg = OmegaConf.create(dict(cfg), flags={"allow_objects": True})
+        resolved = working_cfg["objective"]
+        if isinstance(resolved, ListConfig):
+            return OmegaConf.to_container(resolved, resolve=True, throw_on_missing=True)
+    except OmegaConfBaseException as exc:
         raise DominoConfigError(
-            f"Config objective reference '{raw_spec}' must start with 'ctx.'."
-        )
-    path = raw_spec[len("ctx.") :]
-    return _validate_ctx_path_syntax(path, _OBJECTIVE_SUBJECT)
-
-
-def _parse_objective_value(value: Any) -> _ObjectiveSpec | None:
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return _ObjectiveSpec(is_sequence=False, paths=(_parse_objective_path(value),))
-    if _is_objective_sequence(value):
-        if len(value) == 0:
-            raise DominoConfigError("Config objective sequence must be non-empty.")
-        paths: list[tuple[str, ...]] = []
-        for index, item in enumerate(value):
-            if not isinstance(item, str):
-                raise DominoConfigError(
-                    f"Config objective item at index {index} must be a "
-                    "'ctx.<path>' string."
-                )
-            paths.append(_parse_objective_path(item))
-        return _ObjectiveSpec(is_sequence=True, paths=tuple(paths))
-    raise DominoConfigError(
-        "Config objective must be a 'ctx.<path>' string or a non-empty sequence "
-        "of 'ctx.<path>' strings, or None."
-    )
+            f"{_OBJECTIVE_SUBJECT} failed to resolve: {exc}"
+        ) from exc
+    return resolved
 
 
 def _parse_objective_spec(
@@ -1823,14 +1501,38 @@ def _parse_objective_spec(
     *,
     isolate_dictconfig_cache: bool,
 ) -> _ObjectiveSpec | None:
-    if isinstance(cfg, DictConfig):
-        resolved = _resolve_dictconfig_objective(
-            cfg,
-            isolate_dictconfig_cache=isolate_dictconfig_cache,
-        )
-    else:
-        resolved = _resolve_plain_mapping_objective(cfg)
-    return _parse_objective_value(resolved)
+    def _parse_path(raw_spec: str) -> tuple[str, ...]:
+        if not raw_spec.startswith("ctx."):
+            raise DominoConfigError(
+                f"Config objective reference '{raw_spec}' must start with 'ctx.'."
+            )
+        return _validate_ctx_path_syntax(raw_spec[len("ctx.") :], _OBJECTIVE_SUBJECT)
+
+    resolved = _resolve_raw_objective(
+        cfg, isolate_dictconfig_cache=isolate_dictconfig_cache
+    )
+    if resolved is None:
+        return None
+    if isinstance(resolved, str):
+        return _ObjectiveSpec(is_sequence=False, paths=(_parse_path(resolved),))
+    if isinstance(resolved, Sequence) and not isinstance(
+        resolved, _DISALLOWED_OBJECTIVE_SEQUENCES
+    ):
+        if len(resolved) == 0:
+            raise DominoConfigError("Config objective sequence must be non-empty.")
+        paths: list[tuple[str, ...]] = []
+        for index, item in enumerate(resolved):
+            if not isinstance(item, str):
+                raise DominoConfigError(
+                    f"Config objective item at index {index} must be a "
+                    "'ctx.<path>' string."
+                )
+            paths.append(_parse_path(item))
+        return _ObjectiveSpec(is_sequence=True, paths=tuple(paths))
+    raise DominoConfigError(
+        "Config objective must be a 'ctx.<path>' string or a non-empty sequence "
+        "of 'ctx.<path>' strings, or None."
+    )
 
 
 def _to_container(cfg: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
