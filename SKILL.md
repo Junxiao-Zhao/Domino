@@ -208,19 +208,48 @@ domino --config-path conf/workflow --config-name my_workflow
 python -m domino --config-path conf/workflow --config-name my_workflow
 ```
 
-Hydra overrides can follow the known flags:
+`domino` uses Hydra's native CLI (`hydra.main(version_base=None, config_path=None, config_name=None)`), supporting `-m`/`--multirun`, Sweepers, Launchers, `--cfg`, `--info`, `--help`, `--hydra-help`, and `-cp`/`-cd`/`-cn`. Relative `-cp`/`--config-path` values are normalized against `Path.cwd()`, while `pkg://`, `file://`, and absolute paths are left untouched.
+
+Hydra overrides can follow the flags:
 
 ```bash
 domino --config-path conf/workflow --config-name my_workflow ++ctx.batch_id=20260524
 domino --config-path conf/workflow --config-name my_workflow --dry-run
 domino --config-path conf/workflow --config-name my_workflow ~workflow.save
+domino -cp conf/workflow -cn my_workflow -m 'ctx.batch_id=1,2'
+domino -cp conf/workflow -cn my_workflow --cfg job
+domino -cp conf/workflow -cn my_workflow --info config
 ```
 
-Use `--dry-run` to validate the composed config via `domino.validate(cfg)` and
-log the validated step plan to `stderr` without running any step (Domino writes
-nothing to `stdout`; validating static `module:target` callables still imports
-those modules). Use Hydra's native `~workflow.<step>` override to skip an
-individual step (Domino does not add an `enabled` step key).
+Under `version_base=None`, `hydra.job.chdir=False` is the default, keeping relative
+`.py` callable paths resolved from the current working directory while isolating
+each job or multirun trial in its own `${hydra:runtime.output_dir}` under Hydra's
+default `outputs/` and `multirun/` directories. Logging uses Hydra's native
+`job_logging` (console `stdout` and `<output_dir>/<job_name>.log`).
+
+`--dry-run` validates the composed config via `domino.validate(cfg)` and logs the
+validated step plan without executing any workflow step:
+
+- Static validation still imports static `module:target` callable modules (no
+  workflow steps execute).
+- Managed defaults (`hydra.output_subdir=null`, `hydra/job_logging=stdout`,
+  `hydra/hydra_logging=default`, `hydra.run.dir`, and `hydra.sweep.dir` routed to
+  a temporary directory) are applied as CLI defaults (superseding YAML values for
+  those five settings) to suppress Hydra's default `outputs/`, `multirun/`,
+  `.hydra/`, `multirun.yaml`, and job/hydra `.log` files while keeping console
+  `INFO` logs.
+- Later explicit CLI overrides take precedence natively, and remaining YAML
+  settings or merged handler configuration (e.g., absolute `hydra.sweep.subdir`
+  or custom `hydra.job_logging.handlers`) retain native Hydra behavior.
+- Cleanup is strictly confined to the Domino-owned temporary directory (artifacts
+  inside it are removed on exit; explicit paths outside it are never deleted).
+- `-m --dry-run` targets local `BasicSweeper`/`BasicLauncher` grid validation
+  (for configs using external Sweepers/Launchers like Optuna or Submitit, run
+  single-job `--dry-run` or override `hydra/sweeper=basic hydra/launcher=basic`);
+  combining `--dry-run` with `--experimental-rerun` raises `DominoConfigError`.
+
+Use Hydra's native `~workflow.<step>` override to skip an individual step
+(Domino does not add an `enabled` step key).
 
 ## Config Pattern
 
@@ -351,6 +380,12 @@ Domino writes non-`None` return values back into `ctx`.
   each item is stored under the matching key.
 - Return `None` to store nothing.
 
+For Hydra Sweepers (such as Optuna) under `-m`/`--multirun`, set top-level
+`objective` to a scalar `"ctx.<path>"` string or a non-empty list of
+`"ctx.<path>"` strings (returning a `tuple`). The CLI task returns
+`domino.resolve_objective(cfg, ctx)` (or `None` if omitted) to Hydra, while
+`domino.run(cfg)` continues to return the full `ctx` dict.
+
 Example:
 
 ```yaml
@@ -377,7 +412,8 @@ domino --config-path conf/workflow --config-name my_workflow
 
 `run()` emits step and workflow elapsed timing as `INFO` logs
 (`Finish step <name> (0.01s).` and `Finished workflow (<n> steps, 0.02s).`),
-which the CLI writes to `stderr`.
+which flow through Hydra's native `job_logging` (console `stdout` and
+`<output_dir>/<job_name>.log`) under the CLI.
 
 If the target project uses tests, add at least one smoke test that runs the
 workflow or calls the step functions with representative `ctx` values.

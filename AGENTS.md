@@ -39,9 +39,9 @@ python -m domino --config-path examples/conf --config-name config
 - `exceptions.py`: defines `DominoError`, `DominoConfigError`, `DominoLoadError`, and `DominoExecutionError`.
 - `context.py`: `build_step_kwargs` and `store_result`; raises `DominoConfigError`.
 - `loader.py`: `load_callable`, `load_context_callable`, and `resolve_callable`; raises `DominoLoadError`.
-- `runner.py`: serial `run(cfg)` and non-executing `validate(cfg)` using `context`, `loader.resolve_callable`, and run-scoped resolvers.
-- `cli.py`: single CLI entrypoint (`domino.cli:main`); configures logging, supports `--dry-run`, invokes `runner`.
-- `__init__.py`: public package exports (`run`, `validate`, `resolve_callable`, exceptions).
+- `runner.py`: serial `run(cfg)`, non-executing `validate(cfg)`, and `resolve_objective(cfg, ctx)` using `context`, `loader.resolve_callable`, and run-scoped resolvers.
+- `cli.py`: native `hydra.main` CLI entrypoint (`domino.cli:main`) with cwd-relative `-cp` normalization, picklable task functions, and `--dry-run`.
+- `__init__.py`: public package exports (`run`, `validate`, `resolve_callable`, `resolve_objective`, exceptions).
 - `__main__.py`: delegates `python -m domino` to `domino.cli:main`.
 - `py.typed`: PEP 561 typing marker packaged with `domino`.
 
@@ -50,26 +50,9 @@ python -m domino --config-path examples/conf --config-name config
 - **Scope boundaries**: Do not add parallel execution, DAG scheduling, retries,
   persistence, async execution, or plugin systems unless explicitly requested.
   Skip steps with Hydra native `~workflow.<step>`, not an `enabled` step key.
-- **CLI contract (`src/domino/cli.py`)**: Never replace `cli.py` with
-  `@hydra.main`. Keep `argparse` + `Path.cwd()`-relative `--config-path` +
-  Hydra Compose so `domino --config-path conf --config-name config` resolves
-  against `cwd`; pass trailing Hydra overrides through to `hydra.compose`.
-  `--dry-run` validates via `validate(cfg)` and logs the step plan to `stderr`
-  without executing steps.
-- **Logging**: Configure stdlib logging on the `'domino'` logger writing to
-  `stderr` (without duplicating handlers) so `stdout` stays clean for workflow
-  step output. `run()` emits step/workflow elapsed timing via stdlib `INFO`
-  logging (written to `stderr` under the CLI).
-- **Context & kwargs**: All explicit step `kwargs` are passed through unchanged
-  (even undeclared keys); `ctx` only fills missing declared parameters (or the
-  full `ctx` mapping if a parameter is named `ctx`). Resolve `${ctx.xxx}` and
-  `${callable:...}` dynamically via run-scoped resolvers (no global resolver
-  pollution; even-backslash escaping supported; `ctx:` rejected in initial `ctx`).
-- **Callable dispatch & errors**: Route callable loading through
-  `domino.loader.resolve_callable` (`module:target` or `ctx:object.method`).
-  Raise `DominoLoadError` (including the original spec) for load failures and
-  `DominoConfigError` for invalid config or `return_key`. Include step name on
-  execution/config errors; on `TypeError`, raise `DominoExecutionError` with
-  bound kwargs keys and `auto_bind_ctx`.
-- **Hygiene**: Never commit `docs/plans` or generated artifacts (`__pycache__/`,
-  `.pytest_cache/`, `*.egg-info/`, `build/`, `dist/`).
+- **CLI contract (`src/domino/cli.py`)**: Use native `hydra.main(version_base=None, config_path=None, config_name=None)` (supporting `-m`, Sweepers/Launchers, `--cfg`, `--info`, `--help`, `-cp`/`-cd`/`-cn`). Normalize relative `-cp`/`--config-path` against `Path.cwd()` (leaving `pkg://`, `file://`, and absolute paths untouched). Keep top-level picklable `_hydra_run_task` (returns `resolve_objective(cfg, ctx)`) and `_hydra_dry_run_task` (validates via `validate(cfg)`).
+- **`--dry-run` boundary**: Applies five managed CLI defaults (`hydra.output_subdir=null`, `hydra/job_logging=stdout`, `hydra/hydra_logging=default`, `hydra.run.dir`, `hydra.sweep.dir` routed to a temp dir), superseding YAML for those five settings to suppress `outputs/`, `multirun/`, `.hydra/`, `multirun.yaml`, and job/hydra `.log` files while keeping console `INFO` logs. Later explicit CLI overrides take precedence natively; remaining YAML/merged handler config retains native Hydra behavior. Cleanup is strictly confined to the Domino-owned temp dir (never deletes explicit external paths). `-m --dry-run` targets local `BasicSweeper`/`BasicLauncher` (for external Sweeper/Launcher configs, run single-job `--dry-run` or override `hydra/sweeper=basic hydra/launcher=basic`); combining `--dry-run` with `--experimental-rerun` raises `DominoConfigError`. Static validation still imports static `module:target` modules (no steps execute).
+- **Logging & outputs**: Use Hydra's native `job_logging` (no manual handler or `propagate=False` on `'domino'`). Default `outputs/` and `multirun/` dirs with `hydra.job.chdir=False` keep relative `.py` paths cwd-relative while isolating `${hydra:runtime.output_dir}`.
+- **Context & kwargs**: All explicit step `kwargs` are passed through unchanged (even undeclared keys); `ctx` only fills missing declared parameters (or the full `ctx` mapping if a parameter is named `ctx`). Resolve `${ctx.xxx}` and `${callable:...}` dynamically via run-scoped resolvers (no global resolver pollution; even-backslash escaping supported; `ctx:` rejected in initial `ctx`).
+- **Callable dispatch & errors**: Route callable loading through `domino.loader.resolve_callable` (`module:target` or `ctx:object.method`). Raise `DominoLoadError` (including original spec) for load failures and `DominoConfigError` for invalid config or `return_key`. Include step name on execution/config errors; on `TypeError`, raise `DominoExecutionError` with bound kwargs keys and `auto_bind_ctx`.
+- **Hygiene**: Never commit `docs/plans`, `outputs/`, `multirun/`, or generated artifacts (`__pycache__/`, `.pytest_cache/`, `*.egg-info/`, `build/`, `dist/`).
